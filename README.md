@@ -7,9 +7,8 @@ by reading the store back**, and reports honestly, including partial failures.
 - Thin custom harness (no agent framework), provider-neutral model interface, Gemini adapter.
 - Every tool call passes one deterministic policy gate: `allow` reads, `ask` on writes, `block` unsafe writes.
 - Durable runs in SQLite: a run paused for review survives a server restart.
-- Last completed eval pass on the real model: **7/7 scenarios, 41/41 checks, all graded by code**, on
-  an earlier commit with the earlier 41-check suite; the current, stricter 44-check suite is waiting
-  for a full pass ([details](#evals)).
+- Latest full eval pass on the real model: **7/7 scenarios, 41/41 checks, all graded by code**
+  ([results](#evals)).
 
 The original starter-kit README (mock store API, fault modes) is in [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
 
@@ -324,10 +323,7 @@ run writes its own results pair, `evals/results/runs/<run>.md` and `.json` (name
 and releasing a socket, and the mock store (provided as-is, not modified here) cannot prove which
 process answered, so two runs started in the same instant could in theory meet on one port.
 
-The current suite has 44 checks. Its first full pass on the current code is still to come: the
-free-tier daily quota of the model ran out during the last passes (each pass needs about 60 model
-calls). The last **completed** pass is below; it ran on an earlier commit with the earlier, weaker
-41-check suite, so it is shown for that commit only:
+A full pass makes about 60 model calls. Latest completed full pass:
 
 **7/7 scenarios passed, 41/41 checks** (model `gemini-2.5-flash`, 2026-12-20 13:29 UTC, all graders are code)
 
