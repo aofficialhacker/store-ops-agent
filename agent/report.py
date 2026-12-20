@@ -5,8 +5,11 @@ changes ran, verified values, the overall status) is built here from the databas
 model cannot report a failed write as a success.
 
 Grounding check: every number in the diagnosis must appear, at the precision written, in a
-tool or SQL result of this run (or the request, a policy limit, or a proposed value). It
-proves a number came from data; it cannot prove the number is used in the right context.
+tool or SQL result of this run (or the request, a policy limit, or a proposed value), and
+every ISO date must appear in that data. Numbers inside identifiers (SKU-019, RO-002, run ids)
+are neither checked nor accepted as evidence. Signs are ignored on purpose: "fell 28.8%" is
+the natural way to state a change of -28.8. It proves a number came out of a tool; it cannot
+prove the number is used in the right sentence.
 """
 
 from __future__ import annotations
@@ -17,22 +20,31 @@ from typing import Any
 
 from agent.policy import DEFAULT_LIMITS
 
-_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z?)?")
+_ISO_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:T[\d:.]+Z?)?")
 _LIST_MARKER = re.compile(r"^\s*\d+[.)]\s", re.MULTILINE)
-_TEXT_NUM = re.compile(r"(?<![\w.-])-?\$?\d[\d,]*(?:\.\d+)?%?")  # skips SKU-001, RO-002
-_SOURCE_NUM = re.compile(r"-?\d+(?:\.\d+)?")
+_CURRENCY = re.compile(r"\b(?:USD|US\$)\s?")
+# Not part of an identifier: no letter/underscore before it, no "X-" before it, not mid-number.
+_NOT_IN_ID = r"(?<![A-Za-z_])(?<![A-Za-z]-)(?<![\d.])"
+_TEXT_NUM = re.compile(_NOT_IN_ID + r"-?\$?\d[\d,]*(?:\.\d+)?%?")
+_SOURCE_NUM = re.compile(_NOT_IN_ID + r"-?\d+(?:\.\d+)?")
 
 
 def numbers_in_text(text: str) -> list[str]:
-    text = _LIST_MARKER.sub(" ", _ISO_DATE.sub(" ", text))
+    text = _LIST_MARKER.sub(" ", _ISO_DATE.sub(" ", _CURRENCY.sub("$", text)))
     return [m.group().rstrip(".,") for m in _TEXT_NUM.finditer(text)]
 
 
-def source_numbers(sources: list[str]) -> set[float]:
-    found: set[float] = set()
+def source_numbers(sources: list[str]) -> tuple[set[float], set[str]]:
+    """Numbers and ISO dates found in the sources. Date parts count as numbers ("Nov 20")."""
+    numbers: set[float] = set()
+    dates: set[str] = set()
     for s in sources:
-        found.update(float(n) for n in _SOURCE_NUM.findall(s.replace(",", "")))
-    return found
+        for d in _ISO_DATE.findall(s):
+            dates.add(d)
+            numbers.update(float(part) for part in d.split("-"))
+        stripped = _ISO_DATE.sub(" ", s).replace(",", "")
+        numbers.update(float(n) for n in _SOURCE_NUM.findall(stripped))
+    return numbers, dates
 
 
 def is_grounded(token: str, pool: set[float]) -> bool:
@@ -46,10 +58,23 @@ def is_grounded(token: str, pool: set[float]) -> bool:
 
 
 def check_grounding(text: str, sources: list[str]) -> dict[str, Any]:
-    pool = source_numbers(sources)
+    pool, known_dates = source_numbers(sources)
     tokens = numbers_in_text(text)
-    ungrounded = sorted({t for t in tokens if not is_grounded(t, pool)})
-    return {"numbers_checked": len(tokens), "ungrounded": ungrounded}
+    dates = _ISO_DATE.findall(text)
+    ungrounded = {t for t in tokens if not is_grounded(t, pool)}
+    ungrounded |= {d for d in dates if d not in known_dates}
+    return {
+        "numbers_checked": len(tokens) + len(dates),
+        "ungrounded": sorted(ungrounded),
+        "grounded": not ungrounded,
+    }
+
+
+def mark_unverified(text: str, tokens: list[str]) -> str:
+    """Tag each unbacked number in place, so a reader sees it where it is stated."""
+    for token in sorted(tokens, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w.]){re.escape(token)}(?![\w%])", f"{token} [unverified]", text)
+    return text
 
 
 def grounding_sources(run: dict, proposals: list[dict], events: list[dict]) -> list[str]:
@@ -94,22 +119,34 @@ def overall_status(rows: list[dict], error: str | None) -> str:
     return "failed" if not ok else "partial_failure"
 
 
+def _summary(approved: list[dict], grounding: dict) -> str:
+    ok = [r for r in approved if r["outcome"] == "succeeded"]
+    parts = [f"{len(ok)} of {len(approved)} approved changes verified by read-back"]
+    unknown = [r["proposal_id"] for r in approved if r["outcome"] == "unknown"]
+    failed = [r["proposal_id"] for r in approved if r["outcome"] not in ("succeeded", "unknown")]
+    if failed:
+        parts.append(f"FAILED: {', '.join(failed)}")
+    if unknown:
+        parts.append(f"OUTCOME UNKNOWN (check the store, not resent): {', '.join(unknown)}")
+    if not grounding["grounded"]:
+        parts.append(
+            "WARNING: numbers in the diagnosis not backed by data: "
+            + ", ".join(grounding["ungrounded"])
+        )
+    return "; ".join(parts)
+
+
 def build_report(run: dict, proposals: list[dict], events: list[dict]) -> dict[str, Any]:
     rows = [_change_row(p) for p in proposals if p["status"] != "superseded"]
     status = overall_status(rows, run.get("error"))
     approved = [r for r in rows if r["review"] in ("approved", "edited")]
-    ok = [r for r in approved if r["outcome"] == "succeeded"]
     calls = [e["payload"] for e in events if e["type"] == "model_call"]
+    grounding = check_grounding(run["diagnosis"], grounding_sources(run, proposals, events))
     return {
         "run_id": run["id"],
         "request": run["request"],
         "overall_status": status,
-        "summary": f"{len(ok)} of {len(approved)} approved changes verified by read-back"
-        + (
-            f"; FAILED: {', '.join(r['proposal_id'] for r in approved if r not in ok)}"
-            if len(ok) < len(approved)
-            else ""
-        ),
+        "summary": _summary(approved, grounding),
         "diagnosis": run["diagnosis"],
         "changes": rows,
         "blocked_by_policy": [
@@ -121,7 +158,7 @@ def build_report(run: dict, proposals: list[dict], events: list[dict]) -> dict[s
             for e in events
             if e["type"] == "policy_decision" and e["payload"]["verdict"] == "block"
         ],
-        "grounding": check_grounding(run["diagnosis"], grounding_sources(run, proposals, events)),
+        "grounding": grounding,
         "usage": {
             "model_calls": len(calls),
             "input_tokens": sum(c.get("input_tokens", 0) for c in calls),

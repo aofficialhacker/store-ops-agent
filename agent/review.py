@@ -1,15 +1,17 @@
 """Human review of proposed changes: approve, edit (re-checked by the policy), or reject.
 
-The whole review request is validated before anything is recorded: if one edit is blocked by
-the policy, nothing in the request is applied and the reviewer gets the reasons (HTTP 422).
-Rejections send the run back to the model with the comments; otherwise approved changes run.
+The request is strict (unknown fields, duplicate decisions or a value on a non-edit are
+refused) and validated as a whole before anything is recorded: if one edit is blocked by the
+policy, nothing is applied (HTTP 422). Recording happens in ONE transaction that first checks
+every decided proposal is still pending, so two reviewers cannot overwrite each other, and the
+next phase is saved together with the decisions, so a crash cannot leave a half-saved review.
 """
 
 from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from agent.models.base import Message
 from agent.policy import ProductFacts, decide
@@ -22,15 +24,19 @@ Next = Literal["wait", "investigate", "execute"]
 
 
 class ReviewDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     proposal_id: str
     action: Literal["approve", "edit", "reject"]
-    value: float | int | str | None = None  # the new price / status / quantity, for "edit"
+    value: float | int | str | None = None  # the new price / status / quantity, for "edit" only
     comment: str = ""
 
 
 class ReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     decisions: list[ReviewDecision] = []
-    approve_all: bool = False  # approve every pending proposal not named in `decisions`
+    approve_all: StrictBool = False  # approve every pending proposal not named in `decisions`
     reviewer: str = "reviewer"
 
 
@@ -63,24 +69,33 @@ def _edited_args(p: dict, value: object, client: StoreClient) -> dict:
     return new_args
 
 
+def _check_decision(d: ReviewDecision, pending: dict[str, dict]) -> dict:
+    p = pending.get(d.proposal_id)
+    if p is None:
+        raise ReviewError(422, f"{d.proposal_id} is not a pending proposal of this run")
+    if d.action == "reject" and not d.comment.strip():
+        raise ReviewError(422, f"{d.proposal_id}: a rejection needs a comment for the agent")
+    if d.action == "edit" and d.value is None:
+        raise ReviewError(422, f"{d.proposal_id}: an edit needs a value")
+    if d.action != "edit" and d.value is not None:
+        raise ReviewError(422, f"{d.proposal_id}: a value is only allowed with action 'edit'")
+    return p
+
+
 def _validate(req: ReviewRequest, pending: dict[str, dict], client: StoreClient) -> list[tuple]:
-    named = {d.proposal_id for d in req.decisions}
+    ids = [d.proposal_id for d in req.decisions]
+    if len(ids) != len(set(ids)):
+        raise ReviewError(422, "each proposal may appear only once in a review")
     decisions = list(req.decisions)
     if req.approve_all:
         decisions += [
-            ReviewDecision(proposal_id=pid, action="approve") for pid in pending if pid not in named
+            ReviewDecision(proposal_id=pid, action="approve") for pid in pending if pid not in ids
         ]
     if not decisions:
         raise ReviewError(422, "no decisions given")
     planned = []
     for d in decisions:
-        p = pending.get(d.proposal_id)
-        if p is None:
-            raise ReviewError(422, f"{d.proposal_id} is not a pending proposal of this run")
-        if d.action == "reject" and not d.comment.strip():
-            raise ReviewError(422, f"{d.proposal_id}: a rejection needs a comment for the agent")
-        if d.action == "edit" and d.value is None:
-            raise ReviewError(422, f"{d.proposal_id}: an edit needs a value")
+        p = _check_decision(d, pending)
         new_args = _edited_args(p, d.value, client) if d.action == "edit" else None
         planned.append((d, p, new_args))
     return planned
@@ -93,10 +108,20 @@ def apply_review(db: RunsDB, client: StoreClient, run_id: str, req: ReviewReques
     if run["status"] != "awaiting_review":
         raise ReviewError(409, f"run is {run['status']}, not awaiting_review")
     pending = {p["id"]: p for p in db.proposals(run_id, "pending")}
-    planned = _validate(req, pending, client)
-    if not db.claim(run_id, "awaiting_review", "reviewing", "reviewing"):
-        raise ReviewError(409, "run was reviewed by another request")
+    planned = _validate(req, pending, client)  # may read the store; done outside the transaction
 
+    with db.transaction():
+        run = db.get_run(run_id)
+        still_pending = {p["id"] for p in db.proposals(run_id, "pending")}
+        if run["status"] != "awaiting_review" or any(
+            p["id"] not in still_pending for _, p, _ in planned
+        ):
+            raise ReviewError(409, "this run was reviewed by another request; reload and retry")
+        _record(db, run_id, req.reviewer, planned)
+        return _next_phase(db, run)
+
+
+def _record(db: RunsDB, run_id: str, reviewer: str, planned: list[tuple]) -> None:
     tracer = Tracer(db, run_id)
     status_for = {"approve": "approved", "edit": "edited", "reject": "rejected"}
     for d, p, new_args in planned:
@@ -107,18 +132,19 @@ def apply_review(db: RunsDB, client: StoreClient, run_id: str, req: ReviewReques
             "review_decision",
             proposal_id=p["id"],
             action=d.action,
-            reviewer=req.reviewer,
+            reviewer=reviewer,
             original=p["args"],
             final=new_args or p["args"],
             comment=d.comment,
         )
 
+
+def _next_phase(db: RunsDB, run: dict) -> Next:
+    run_id = run["id"]
     if db.proposals(run_id, "pending"):
-        db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
         return "wait"
     this_round = [p for p in db.proposals(run_id) if p["round"] == run["round"]]
-    rejected = [p for p in this_round if p["status"] == "rejected"]
-    if not rejected:
+    if not any(p["status"] == "rejected" for p in this_round):
         db.update_run(run_id, status="executing", stage="executing")
         return "execute"
     lines = [_review_line(p) for p in this_round if p["status"] != "superseded"]

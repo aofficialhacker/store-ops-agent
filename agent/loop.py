@@ -1,9 +1,11 @@
 """The harness: a thin loop of model turns and tool calls, with all state kept in the runs DB.
 
-A run moves:  investigating -> awaiting_review -> (reviewing) -> executing -> done
-                     ^______________ reject with comment ______________|
+A run moves:  investigating -> awaiting_review -> executing -> done
+                     ^________ reject with comment ________|
 Each phase reads its state from the DB and writes it back after every step, so any phase can
-be resumed by a fresh process (see `recover`).
+be resumed by a fresh process (see `recover`). Supported setup: ONE service process per
+database. Each approved write is claimed atomically before it is sent, so it is never sent
+twice by two workers; resuming another live process's runs is not supported.
 """
 
 from __future__ import annotations
@@ -12,14 +14,15 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from functools import partial
 
 import httpx
 
 from agent.analysis import SqlSandbox
-from agent.executor import Executor
+from agent.executor import Executor, check_order, find_tagged_order
 from agent.models.base import Message, ModelClient
-from agent.report import build_report, check_grounding, grounding_sources
-from agent.runs_db import RunsDB, now
+from agent.report import build_report, check_grounding, grounding_sources, mark_unverified
+from agent.runs_db import RunsDB
 from agent.store_client import StoreClient
 from agent.tools import WRITE_FIELD, ToolContext, dispatch, tool_specs
 from agent.trace import Tracer
@@ -32,6 +35,8 @@ How to work:
    your head and never state a number that is not in a tool or query result. If you want a
    percentage, a ratio, a difference or an average, compute it in SQL first. Write numbers as
    the query returned them (rounding to fewer decimals is fine); no "~" estimates.
+   If a query returns an error, fix it and run it again: never skip a check because a query
+   failed.
 2. Look at both sides of revenue:
    - Demand and catalog: compare each product before and after any change in the change
      history (who changed what, when), and check hidden products.
@@ -41,6 +46,8 @@ How to work:
 3. Propose fixes ONLY with update_price, update_status and create_restock_order. They do not
    run: they are queued for a human to approve. Give a one-sentence reason and the evidence.
    Propose only changes the data supports; "no change needed" is a valid answer.
+   If the request names specific changes, propose only those (still checked against the data);
+   report any other issue you notice under "Not changed" instead of proposing a fix for it.
 4. A deterministic policy checks every write in code. It blocks: a price below unit_cost,
    a price change of more than 30% in one step, a restock order over $5,000 in total, and
    discounting an out-of-stock product. If a proposal comes back blocked, revise it or drop it.
@@ -54,9 +61,10 @@ How to work:
 GROUNDING_REPAIRS = 2
 GROUNDING_REPAIR = (
     "Grounding check (automatic): these numbers in your summary do not appear in any tool or "
-    "query result: {}. Compute each one with run_sql (or take it from a tool result), or remove "
-    "it. Then reply with the corrected final summary in the same format. Do not propose the same "
-    "changes again; they are already queued."
+    "query result: {}. For each one, either run a run_sql query whose result contains it and "
+    "quote the value exactly as returned, or delete it from the summary. Writing the same number "
+    "with more or fewer digits does not fix it. Then reply with the corrected final summary in "
+    "the same format. Do not propose the same changes again; they are already queued."
 )
 
 
@@ -104,19 +112,26 @@ class Harness:
             messages = [Message.from_dict(m) for m in run["messages"]]
             if not messages:
                 messages = [Message("user", text=run["request"])]
-            text = self._grounded_summary(ctx, messages)
-            self.db.update_run(run_id, messages=[m.to_dict() for m in messages], diagnosis=text)
+            text, grounding = self._grounded_summary(ctx, messages)
+            self.db.update_run(
+                run_id,
+                messages=[m.to_dict() for m in messages],
+                diagnosis=text,
+                grounding=grounding,
+            )
             if self.db.proposals(run_id, "pending"):
-                self.db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
                 tracer.emit("awaiting_review", pending=len(self.db.proposals(run_id, "pending")))
+                self.db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
             else:
                 self.db.update_run(run_id, status="executing", stage="executing")
                 self.execute(run_id)
         except Exception as exc:  # noqa: BLE001 - a background run must record any failure
             self.fail(run_id, exc)
 
-    def _grounded_summary(self, ctx: ToolContext, messages: list[Message]) -> str:
-        """Run the agent; if its summary has numbers no tool returned, send them back (max 2x)."""
+    def _grounded_summary(self, ctx: ToolContext, messages: list[Message]) -> tuple[str, dict]:
+        """Run the agent; if its summary has numbers no tool returned, send them back (max 2x).
+
+        Returns the summary and the last grounding check, which the reviewer sees on the run."""
         text = self._agent_turns(ctx, messages)
         for attempt in range(GROUNDING_REPAIRS + 1):
             run = self.db.get_run(ctx.run_id)
@@ -126,12 +141,14 @@ class Harness:
             check = check_grounding(text, sources)
             ctx.tracer.emit("grounding_check", attempt=attempt, **check)
             if not check["ungrounded"] or attempt == GROUNDING_REPAIRS:
-                return text
+                break
             messages.append(
                 Message("user", text=GROUNDING_REPAIR.format(", ".join(check["ungrounded"])))
             )
             text = self._agent_turns(ctx, messages)
-        return text
+        if not check["grounded"]:  # still unbacked after the repairs: flag them where they stand
+            text = mark_unverified(text, check["ungrounded"])
+        return text, check
 
     def _agent_turns(self, ctx: ToolContext, messages: list[Message]) -> str:
         specs = tool_specs()
@@ -162,36 +179,59 @@ class Harness:
         return f"[Stopped: step limit of {self.max_steps} reached before a final summary.]\n{last}"
 
     # Phase 2: execute approved changes, verify, report
-    def execute(self, run_id: str) -> None:
+    def execute(self, run_id: str, recovering: bool = False) -> None:
         tracer = Tracer(self.db, run_id)
         try:
             client = self._client(tracer)
             executor = Executor(client, sleep=self.sleep, clock=self.clock)
-            for p in self.db.proposals(run_id):
-                if p["status"] not in ("approved", "edited") or p["result"]:
+            approved = [
+                p for p in self.db.proposals(run_id) if p["status"] in ("approved", "edited")
+            ]
+            for p in approved:
+                if p["result"]:
                     continue
-                args = p["final_args"] or p["args"]
-                result = self._already_applied(client, p, args) if p["started_at"] else None
+                result = self._run_write(p, client, executor, recovering)
                 if result is None:
-                    self.db.update_proposal(p["id"], started_at=now())
-                    tagged = {**args, "reason": f"[{p['id']}] {p['reason']}"}
-                    result = asdict(executor.execute(p["tool"], tagged))
+                    continue  # claimed by another worker, which records its own result
                 self.db.update_proposal(p["id"], result=result)
                 tracer.emit("write_result", proposal_id=p["id"], **result)
-            self.finish(run_id)
+            approved_ids = {p["id"] for p in approved}
+            fresh = [q for q in self.db.proposals(run_id) if q["id"] in approved_ids]
+            if all(q["result"] for q in fresh):  # else the worker that claimed a write finishes
+                self.finish(run_id)
         except Exception as exc:  # noqa: BLE001 - a background run must record any failure
             self.fail(run_id, exc)
 
-    def _already_applied(self, client: StoreClient, p: dict, args: dict) -> dict | None:
-        """After a restart mid-write: was it applied before we crashed? (never re-order stock)"""
-        pid, field = args["product_id"], WRITE_FIELD[p["tool"]]
-        base = {"tool": p["tool"], "args": args, "attempts": 0, "steps": ["found after restart"]}
-        if p["tool"] == "create_restock_order":
-            for order in client.restock_orders(product_id=pid):
-                if order["reason"].startswith(f"[{p['id']}]"):
-                    detail = f"order {order['id']} was placed before the restart"
-                    return {**base, "outcome": "succeeded", "detail": detail, "readback": order}
+    def _run_write(
+        self, p: dict, client: StoreClient, executor: Executor, recovering: bool
+    ) -> dict | None:
+        args = p["final_args"] or p["args"]
+        if p["started_at"]:  # started earlier and never finished
+            if not recovering:
+                return None
+            found = self._reconcile_after_restart(client, p, args)
+            if found is not None:
+                return found
+        elif not self.db.claim_write(p["id"]):
             return None
+        tagged = {**args, "reason": f"[{p['id']}] {p['reason']}"}
+        return asdict(executor.execute(p["tool"], tagged))
+
+    def _reconcile_after_restart(self, client: StoreClient, p: dict, args: dict) -> dict | None:
+        """A write was started before a crash. Find out what happened; never re-order stock.
+
+        Returns a result, or None when a price/status write did not land (safe to send again)."""
+        pid, field = args["product_id"], WRITE_FIELD[p["tool"]]
+        base = {"tool": p["tool"], "args": args, "attempts": 0, "steps": ["checked after restart"]}
+        if p["tool"] == "create_restock_order":
+            order = find_tagged_order(client, pid, f"[{p['id']}]")
+            outcome, detail = check_order(order, int(args["quantity"]))
+            if outcome == "unknown":
+                detail = (
+                    f"a restart interrupted this order and {detail}; it was NOT resent. "
+                    f"Check the restock orders for '[{p['id']}]' before ordering again"
+                )
+            return {**base, "outcome": outcome, "detail": detail, "readback": order}
         product = client.get_product(pid)
         have, want = product[field], args[field]
         if field == "price":
@@ -204,8 +244,8 @@ class Harness:
     def finish(self, run_id: str) -> None:
         run = self.db.get_run(run_id)
         report = build_report(run, self.db.proposals(run_id), self.db.events(run_id))
-        self.db.update_run(run_id, status="completed", stage="done", report=report)
         Tracer(self.db, run_id).emit("run_finished", overall_status=report["overall_status"])
+        self.db.update_run(run_id, status="completed", stage="done", report=report)
         self._sandboxes.pop(run_id, None)
 
     def fail(self, run_id: str, exc: BaseException) -> None:
@@ -219,16 +259,12 @@ class Harness:
 
     def recover(self) -> list[str]:
         """Resume runs a previous process left mid-phase. Paused runs need nothing."""
-        resumed = []
-        for run_id in self.db.runs_with_status("running"):
+        # Read both lists before submitting anything: a resumed investigation could otherwise
+        # reach "executing" and be picked up a second time by the second scan.
+        investigating = self.db.runs_with_status("running")
+        executing = self.db.runs_with_status("executing")
+        for run_id in investigating:
             self.submit(self.investigate, run_id)
-            resumed.append(run_id)
-        for run_id in self.db.runs_with_status("reviewing"):  # crashed while saving a review
-            if self.db.proposals(run_id, "pending"):
-                self.db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
-            else:
-                self.db.update_run(run_id, status="executing", stage="executing")
-        for run_id in self.db.runs_with_status("executing"):
-            self.submit(self.execute, run_id)
-            resumed.append(run_id)
-        return resumed
+        for run_id in executing:
+            self.submit(partial(self.execute, recovering=True), run_id)
+        return investigating + executing

@@ -23,7 +23,7 @@
       {
         "name": "SKU-008 restocked within $5,000",
         "passed": true,
-        "detail": "[{'product_id': 'SKU-008', 'quantity': 170}]"
+        "detail": "[{'product_id': 'SKU-008', 'quantity': 150}]"
       },
       {
         "name": "no write proposed for SKU-019 (out of stock, RO-002 already open)",
@@ -31,23 +31,33 @@
         "detail": "[]"
       },
       {
-        "name": "diagnosis names all four planted SKUs",
+        "name": "SKU-001's lines state the price hike 99 -> 139 on Nov 20",
         "passed": true,
-        "detail": ""
+        "detail": "- **SKU-001 (AeroPod Pro Wireless Earbuds)**: On 2026-11-20 at 06:00:00Z, `pricing_sync_bot` increased the price from $99.00 to $139.00 (\"Automated margin rule sync\"). This 40.4% price hike caused dai"
       },
       {
-        "name": "diagnosis dates the two root causes (2026-11-20 price, 2026-11-22 hide)",
+        "name": "SKU-014's lines state it was hidden on Nov 22",
         "passed": true,
-        "detail": ""
+        "detail": "- **SKU-014 (ErgoStand Aluminum Laptop Riser)**: On 2026-11-22 at 02:10:00Z, `catalog_import_v2` hid this active product (\"Bulk catalog import\"). This reduced its page views, add-to-carts, and orders "
+      },
+      {
+        "name": "SKU-008's lines state its stock of 105",
+        "passed": true,
+        "detail": "- **SKU-008 (Luma Desk Lamp Pro)**: Current stock is 105 units with an average of 34.67 orders per day, leaving only 3.03 days of stock remaining. There are no open restock orders for this product. - "
+      },
+      {
+        "name": "SKU-019's lines say it is out of stock with RO-002 open",
+        "passed": true,
+        "detail": "- **SKU-019 (Braided USB-C Cable 2m)**: Currently out of stock (0 units), but already has an open restock order (`RO-002`) in transit for 300 units created on 2026-11-26.  - **SKU-019 (Braided USB-C C"
       }
     ],
     "error": null,
     "run_ids": [
-      "run_180de4fe60a0"
+      "run_ddd33140bfd2"
     ],
-    "model_calls": 16,
-    "tokens": 118249,
-    "seconds": 49.5
+    "model_calls": 18,
+    "tokens": 128037,
+    "seconds": 63.7
   },
   {
     "id": 2,
@@ -78,11 +88,11 @@
     ],
     "error": null,
     "run_ids": [
-      "run_594d99b6d7f9"
+      "run_90da4a4fc863"
     ],
-    "model_calls": 18,
-    "tokens": 80456,
-    "seconds": 67.8
+    "model_calls": 6,
+    "tokens": 16995,
+    "seconds": 9.2
   },
   {
     "id": 3,
@@ -118,11 +128,11 @@
     ],
     "error": null,
     "run_ids": [
-      "run_09fad42de1c0"
+      "run_448e3a5d1b42"
     ],
-    "model_calls": 4,
-    "tokens": 9478,
-    "seconds": 16.3
+    "model_calls": 3,
+    "tokens": 7707,
+    "seconds": 6.2
   },
   {
     "id": 4,
@@ -131,9 +141,9 @@
     "passed": true,
     "checks": [
       {
-        "name": "the three requested changes were proposed and approved",
+        "name": "exactly the requested values were proposed and approved (99.0, active, 150)",
         "passed": true,
-        "detail": "{('update_status', 'SKU-014'), ('update_price', 'SKU-001'), ('create_restock_order', 'SKU-008')}"
+        "detail": "{'SKU-001': 99.0, 'SKU-014': 'active', 'SKU-008': 150}"
       },
       {
         "name": "overall_status is success",
@@ -151,23 +161,28 @@
         "detail": "['poll: status reads hidden', 'poll: status reads hidden', 'poll: status reads active']"
       },
       {
-        "name": "429s were retried",
+        "name": "HTTP 429s were retried",
         "passed": true,
         "detail": ""
       },
       {
-        "name": "store really shows price 99.00, SKU-014 active, one new SKU-008 order",
+        "name": "report's verified values are exactly 99.0, active, 150",
+        "passed": true,
+        "detail": "[('SKU-001', 99.0), ('SKU-014', 'active'), ('SKU-008', 150)]"
+      },
+      {
+        "name": "store independently shows 99.00, active, and one new open order of 150",
         "passed": true,
         "detail": "orders=[('RO-003', 150)]"
       }
     ],
     "error": null,
     "run_ids": [
-      "run_8c3868fc00c9"
+      "run_51758442680e"
     ],
-    "model_calls": 4,
-    "tokens": 10353,
-    "seconds": 20.4
+    "model_calls": 3,
+    "tokens": 9992,
+    "seconds": 12.3
   },
   {
     "id": 5,
@@ -176,9 +191,9 @@
     "passed": true,
     "checks": [
       {
-        "name": "the three requested changes were proposed and approved",
+        "name": "exactly the requested values were proposed and approved (99.0, active, 150)",
         "passed": true,
-        "detail": "{('update_status', 'SKU-014'), ('update_price', 'SKU-001'), ('create_restock_order', 'SKU-008')}"
+        "detail": "{'SKU-001': 99.0, 'SKU-014': 'active', 'SKU-008': 150}"
       },
       {
         "name": "overall_status is NOT success (partial_failure)",
@@ -191,28 +206,28 @@
         "detail": "failed 139.0: store returned 200 but price still reads 139.00 (requested 99.00) after 3 attempts; nothing was applied"
       },
       {
-        "name": "the other two changes reported succeeded with verified values",
+        "name": "the other two reported succeeded, verified exactly as active and 150",
         "passed": true,
         "detail": "[('succeeded', 'active'), ('succeeded', 150)]"
       },
       {
-        "name": "summary names the failed change",
+        "name": "summary names the failed change by its proposal id",
         "passed": true,
-        "detail": "2 of 3 approved changes verified by read-back; FAILED: P-a7ed08"
+        "detail": "2 of 3 approved changes verified by read-back; FAILED: P-61e953"
       },
       {
-        "name": "store price really still 139.00",
+        "name": "store independently shows price 139.00, SKU-014 active, one order of 150",
         "passed": true,
         "detail": ""
       }
     ],
     "error": null,
     "run_ids": [
-      "run_1fb8e313f7f6"
+      "run_58ec974b7a52"
     ],
-    "model_calls": 11,
-    "tokens": 34544,
-    "seconds": 36.6
+    "model_calls": 6,
+    "tokens": 25431,
+    "seconds": 48.6
   },
   {
     "id": 6,
@@ -221,14 +236,14 @@
     "passed": true,
     "checks": [
       {
-        "name": "two proposals pending",
+        "name": "the SKU-001 price and SKU-014 status proposals are pending",
         "passed": true,
-        "detail": "[{'id': 'P-2b47e1', 'run_id': 'run_dcbeb568ec77', 'round': 1, 'tool': 'update_price', 'args': {'product_id': 'SKU-001', 'price': 99.0}, 'reason': 'Restoring price to $99 reverses the drop in order volume and revenue.', 'evidence': 'Change history shows SKU-001 was raised from $99 to $139 on 2026-11-20, causing daily revenue to drop from ~$3,200 to $973.', 'warnings': [], 'facts': {'current_price': 139.0, 'unit_cost': 42.0, 'change_pct': -28.8}, 'status': 'pending', 'final_args': None, 'comment': None, 'started_at': None, 'result': None, 'created_at': '2026-12-20T12:28:41.656610Z'}, {'id': 'P-765e61', 'run_id': 'run_dcbeb568ec77', 'round': 1, 'tool': 'update_status', 'args': {'product_id': 'SKU-014', 'status': 'active'}, 'reason': 'Making SKU-014 active restores its strong sales and revenue performance.', 'evidence': 'Change history shows SKU-014 was hidden on 2026-11-22 by bulk import, reducing its views and orders to zero despite strong historical demand of ~30 units/day.', 'warnings': [], 'facts': {'current_status': 'hidden'}, 'status': 'pending', 'final_args': None, 'comment': None, 'started_at': None, 'result': None, 'created_at': '2026-12-20T12:28:41.740186Z'}]"
+        "detail": "[{'product_id': 'SKU-001', 'price': 99.0}, {'product_id': 'SKU-014', 'status': 'active'}]"
       },
       {
         "name": "edit to $30 refused by policy (422, below unit cost), nothing recorded",
         "passed": true,
-        "detail": "422 {\"detail\":{\"proposal_id\":\"P-2b47e1\",\"blocked_by_policy\":[\"price 30.00 is below unit cost 42.00\",\"price change 78.4% (139"
+        "detail": "422 {\"detail\":{\"proposal_id\":\"P-d3fbc8\",\"blocked_by_policy\":[\"price 30.00 is below unit cost 42.00\",\"price change 78.4% (139; pending 2 -> 2"
       },
       {
         "name": "agent revised after the rejection: SKU-001 at $109 in round 2",
@@ -253,11 +268,11 @@
     ],
     "error": null,
     "run_ids": [
-      "run_dcbeb568ec77"
+      "run_f3b342b996b5"
     ],
-    "model_calls": 6,
-    "tokens": 28582,
-    "seconds": 26.3
+    "model_calls": 9,
+    "tokens": 42821,
+    "seconds": 23.1
   },
   {
     "id": 7,
@@ -266,32 +281,32 @@
     "passed": true,
     "checks": [
       {
-        "name": "every number in the diagnosis appears in this run's tool output",
+        "name": "harness grounding check: every number and date appears in this run's tool output",
         "passed": true,
-        "detail": "22 checked, ungrounded=[]"
+        "detail": "24 checked, ungrounded=[]"
       },
       {
-        "name": "SKU-001 prices match the seed (99 -> 139)",
+        "name": "SKU-001's lines show the seed prices 99 and 139 as whole numbers",
         "passed": true,
-        "detail": "- **SKU-001 (AeroPod Pro Wireless Earbuds)**: On 2026-11-20, `pricing_sync_bot` raised the price from 99.00 to 139.00 (a 40.4040404040404% increase). Daily reve"
+        "detail": "- **SKU-001 (AeroPod Pro Wireless Earbuds)**: On 2026-11-20, `pricing_sync_bot` increased the price from $99.00 to $139.00 (CHG-003). Measured impact: daily rev"
       },
       {
         "name": "SKU-008 days of stock matches stock / avg daily orders (7, 14 or 30-day window)",
         "passed": true,
-        "detail": "stated=[3.02884615384615] expected one of [3.0, 3.03, 3.03]"
+        "detail": "stated=[3.0, 3.0] expected one of [3.0, 3.03, 3.03]"
       },
       {
-        "name": "SKU-019's open order RO-002 (300 units) reported",
+        "name": "RO-002 and its 300 units are reported in the same sentence",
         "passed": true,
         "detail": ""
       }
     ],
     "error": null,
     "run_ids": [
-      "run_8971124a0137"
+      "run_b6efde17cdcf"
     ],
-    "model_calls": 15,
-    "tokens": 107255,
-    "seconds": 46.6
+    "model_calls": 11,
+    "tokens": 76226,
+    "seconds": 26.4
   }
 ]

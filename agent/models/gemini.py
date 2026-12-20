@@ -11,6 +11,7 @@ from google.genai import types
 
 from agent.models.base import Message, ModelReply, ToolCall, ToolSpec, Usage
 
+_TIMEOUT_MS = 120_000  # per model request; the SDK's default is no timeout at all
 # Retry the model API on rate limits and transient server errors (free tier hits 429 often).
 _RETRY = types.HttpRetryOptions(
     attempts=6, initial_delay=2.0, max_delay=60.0, http_status_codes=[429, 500, 502, 503, 504]
@@ -24,8 +25,10 @@ class GeminiModel:
         self.name = f"gemini:{model}"
         self._model = model
         self._temperature = temperature
+        # A finite timeout per request: without it a stalled connection holds a worker forever.
         self._client = genai.Client(
-            api_key=api_key, http_options=types.HttpOptions(retry_options=_RETRY)
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=_TIMEOUT_MS, retry_options=_RETRY),
         )
 
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> ModelReply:

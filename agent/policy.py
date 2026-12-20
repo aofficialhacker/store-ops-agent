@@ -7,6 +7,7 @@ deny), so adding a write tool without a rule here cannot silently skip the polic
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -55,7 +56,14 @@ class Decision:
 
 
 def _price_rules(args: Mapping[str, Any], p: ProductFacts, limits: PolicyLimits) -> list[str]:
-    new = round(float(args["price"]), 2)
+    raw = float(args["price"])
+    if not math.isfinite(raw):  # NaN compares False with everything and would pass every rule
+        return [f"price must be a finite number (got {raw})"]
+    if round(raw, 2) != raw:
+        return [
+            f"price must be in whole cents (got {raw}); the approved and applied value must match"
+        ]
+    new = raw
     if new <= 0:
         return [f"price must be greater than 0 (got {new:.2f})"]
     reasons = []

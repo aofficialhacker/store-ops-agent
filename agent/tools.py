@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from agent.analysis import SqlError, SqlSandbox
 from agent.models.base import ToolCall, ToolSpec
@@ -31,23 +31,27 @@ class ToolContext:
     tracer: Tracer
 
 
-# Inputs
+# Inputs. Product ids must be canonical ("SKU-001"), so one product cannot hide behind two
+# spellings (e.g. URL-encoded) and slip past the one-change-per-product rule.
+ProductId = Annotated[str, Field(pattern=r"^SKU-\d{3}$", description="e.g. SKU-001")]
+
+
 class ListProducts(BaseModel):
     category: Literal["audio", "home_office", "accessories"] | None = None
     status: Literal["active", "hidden"] | None = None
 
 
 class GetProduct(BaseModel):
-    product_id: str = Field(description="e.g. SKU-001")
+    product_id: ProductId
 
 
 class ChangeHistory(BaseModel):
-    product_id: str | None = None
+    product_id: ProductId | None = None
     since: str | None = Field(default=None, description="ISO timestamp prefix, e.g. 2026-11-15")
 
 
 class RestockOrders(BaseModel):
-    product_id: str | None = None
+    product_id: ProductId | None = None
     status: Literal["open", "received", "cancelled"] | None = None
 
 
@@ -57,13 +61,25 @@ class RunSql(BaseModel):
 
 
 class _WriteBase(BaseModel):
-    product_id: str
-    reason: str = Field(description="Why this change fixes the problem, in one sentence.")
-    evidence: str = Field(description="The query results / tool outputs that support it.")
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    product_id: ProductId
+    reason: str = Field(
+        min_length=3, description="Why this change fixes the problem, one sentence."
+    )
+    evidence: str = Field(min_length=3, description="The query results / tool outputs behind it.")
 
 
 class UpdatePrice(_WriteBase):
-    price: float = Field(description="New price in USD.")
+    # No NaN/inf (every comparison with NaN is False, so it would pass every rule).
+    price: float = Field(allow_inf_nan=False, description="New price in USD, whole cents.")
+
+    @field_validator("price")
+    @classmethod
+    def whole_cents(cls, v: float) -> float:
+        if round(v, 2) != v:
+            raise ValueError("price must be in whole cents (at most 2 decimals)")
+        return v
 
 
 class UpdateStatus(_WriteBase):
@@ -155,25 +171,31 @@ def tool_specs() -> list[ToolSpec]:
 
 
 def dispatch(ctx: ToolContext, call: ToolCall) -> dict[str, Any]:
-    """Run one model tool call through validation and policy. Returns what the model sees."""
+    """Run one model tool call through validation and policy. Returns what the model sees.
+
+    Every attempt is traced, including unknown tools and invalid input."""
+    with ctx.tracer.timed() as t:
+        output = _dispatch(ctx, call)
+    ctx.tracer.emit("tool_call", tool=call.name, args=call.args, output=output, **t)
+    return output
+
+
+def _dispatch(ctx: ToolContext, call: ToolCall) -> dict[str, Any]:
     tool = TOOLS.get(call.name)
     if tool is None:
         return {"error": f"unknown tool '{call.name}'"}
     try:
         args = tool.input_model.model_validate(call.args)
     except ValidationError as exc:
-        return {"error": f"invalid input: {exc.errors(include_url=False)}"}
-    with ctx.tracer.timed() as t:
-        if tool.kind == "write":
-            output = _propose(ctx, tool, args)
-        else:
-            ctx.tracer.emit("policy_decision", tool=tool.name, args=call.args, verdict="allow")
-            try:
-                output = {"result": tool.handler(ctx, args)}  # type: ignore[misc]
-            except (StoreError, SqlError) as exc:
-                output = {"error": str(exc)}
-    ctx.tracer.emit("tool_call", tool=tool.name, args=call.args, output=output, **t)
-    return output
+        errors = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
+        return {"error": f"invalid input: {errors}"}
+    if tool.kind == "write":
+        return _propose(ctx, tool, args)
+    ctx.tracer.emit("policy_decision", tool=tool.name, args=call.args, verdict="allow")
+    try:
+        return {"result": tool.handler(ctx, args)}  # type: ignore[misc]
+    except (StoreError, SqlError) as exc:
+        return {"error": str(exc)}
 
 
 def _facts(tool: str, change: dict[str, Any], p: ProductFacts | None) -> dict[str, Any]:

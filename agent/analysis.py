@@ -7,7 +7,8 @@ SELECT / WITH statement at a time.
 Protects against: any write or schema change (authorizer allows only reads and functions,
 plus PRAGMA query_only), ATTACH of files, PRAGMAs, extension loading (off by default),
 more than one statement per call, runaway queries (stopped after `time_limit_s`), and huge
-results flooding the prompt (capped at `max_rows`).
+results flooding the prompt (capped at `max_rows` rows, `max_cell_chars` per cell and
+`max_result_chars` in total, since one row can carry a lot, e.g. group_concat).
 Does NOT protect against: a wrong but valid query (the model can still ask the wrong
 question), the snapshot going stale while the run is paused, or memory use inside the time
 limit. It is a guard for a trusted model on read-only data, not a sandbox for hostile code.
@@ -15,6 +16,7 @@ limit. It is a guard for a trusted model on read-only data, not a sandbox for ho
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -52,10 +54,17 @@ class SqlError(Exception):
 
 class SqlSandbox:
     def __init__(
-        self, data: dict[str, list[dict]], time_limit_s: float = 2.0, max_rows: int = 200
+        self,
+        data: dict[str, list[dict]],
+        time_limit_s: float = 2.0,
+        max_rows: int = 200,
+        max_cell_chars: int = 500,
+        max_result_chars: int = 20_000,
     ) -> None:
         self.time_limit_s = time_limit_s
         self.max_rows = max_rows
+        self.max_cell_chars = max_cell_chars
+        self.max_result_chars = max_result_chars
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         for table, columns in _TABLES.items():
@@ -102,12 +111,24 @@ class SqlSandbox:
                 self._conn.set_progress_handler(None, 0)
         columns = [d[0] for d in cur.description or []]
         truncated = len(rows) > self.max_rows
-        return {
-            "columns": columns,
-            "rows": [list(r) for r in rows[: self.max_rows]],
-            "row_count": min(len(rows), self.max_rows),
-            "truncated": truncated,
-        }
+        kept: list[list[Any]] = []
+        size = 0
+        for row in rows[: self.max_rows]:
+            capped = [_cap_cell(v, self.max_cell_chars) for v in row]
+            size += len(json.dumps(capped, default=str))
+            if size > self.max_result_chars:  # one row can hold a lot (group_concat)
+                truncated = True
+                break
+            kept.append(capped)
+        return {"columns": columns, "rows": kept, "row_count": len(kept), "truncated": truncated}
+
+
+def _cap_cell(value: Any, limit: int) -> Any:
+    if isinstance(value, bytes):
+        value = value.hex()
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit] + f"...[cut, {len(value)} chars]"
+    return value
 
 
 def _authorize(action: int, *_args: Any) -> int:

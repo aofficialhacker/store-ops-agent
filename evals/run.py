@@ -40,6 +40,11 @@ def start_store() -> subprocess.Popen:
         "STORE_SILENT_PRICE_FAIL_MODE": "first_write",
         "STORE_STATUS_LAG_SECONDS": "2.0",
     }
+    try:  # never reset a store we did not start
+        httpx.get(f"{STORE_URL}/health", timeout=1.0)
+        raise RuntimeError(f"port {PORT} is already in use; stop that process and retry")
+    except httpx.TransportError:
+        pass
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -54,6 +59,8 @@ def start_store() -> subprocess.Popen:
         env=env,
     )
     for _ in range(60):
+        if proc.poll() is not None:
+            raise RuntimeError(f"mock store exited with code {proc.returncode}")
         try:
             httpx.get(f"{STORE_URL}/health", timeout=1.0).raise_for_status()
             return proc

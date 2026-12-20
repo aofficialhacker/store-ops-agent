@@ -46,7 +46,7 @@ class ScriptedModel:
 
 
 def W(tool, pid, **kw):  # noqa: N802 - tiny helper for a write tool call
-    return (tool, {"product_id": pid, "reason": "r", "evidence": "e", **kw})
+    return (tool, {"product_id": pid, "reason": "fix it", "evidence": "the query", **kw})
 
 
 SQL = (
@@ -231,6 +231,9 @@ def test_numbers_still_ungrounded_after_two_repairs_stay_flagged_in_the_report()
         report = api.get(f"/runs/{run_id}/report").json()
         assert report["overall_status"] == "no_changes"
         assert set(report["grounding"]["ungrounded"]) == {"37.5%", "$12,345"}
+        assert "37.5% [unverified]" in report["diagnosis"]
+        assert "$12,345 [unverified]" in report["diagnosis"]
+        assert "WARNING" in report["summary"]
 
 
 def test_write_proposals_carry_code_computed_facts():

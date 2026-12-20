@@ -7,7 +7,7 @@ by reading the store back**, and reports honestly, including partial failures.
 - Thin custom harness (no agent framework), provider-neutral model interface, Gemini adapter.
 - Every tool call passes one deterministic policy gate: `allow` reads, `ask` on writes, `block` unsafe writes.
 - Durable runs in SQLite: a run paused for review survives a server restart.
-- Latest evals on the real model: **7/7 scenarios, 38/38 checks, all graded by code** ([results](#evals)).
+- Latest evals on the real model: **7/7 scenarios, 41/41 checks, all graded by code** ([results](#evals)).
 
 The original starter-kit README (mock store API, fault modes) is in [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
 
@@ -36,7 +36,7 @@ uv run store-api              # terminal 1: mock store on :8100
 uv run agent-api              # terminal 2: agent service on :8200
 
 uv run python -m evals.run    # evals: starts its own store on :8199, real model, ~5 min
-uv run pytest                 # 52 unit/integration tests, no model or key needed
+uv run pytest                 # 73 unit/integration tests, no model or key needed
 uv run ruff check .
 ```
 
@@ -91,8 +91,8 @@ every step, so a fresh process can pick any run up (`Harness.recover()` on start
 | The overall status and the outcome table of the report | How to revise after a block or a rejection |
 | Whether every number in the summary appears in tool output | |
 
-Why a custom loop instead of LangGraph: the whole harness is `loop.py` (about 210 lines, including the
-system prompt and crash recovery) plus one dispatch function, so every decision is visible and testable; durable pause/resume is a SQLite row, not a framework
+Why a custom loop instead of LangGraph: the whole harness is `loop.py` (about 245 lines, including the
+system prompt, the grounding repair and crash recovery) plus one dispatch function, so every decision is visible and testable; durable pause/resume is a SQLite row, not a framework
 checkpointer. Model wiring is isolated behind `ModelClient.complete(system, messages, tools)`: an OpenAI
 or Anthropic adapter is one more file in `agent/models/` and one line in `get_model()`.
 
@@ -157,9 +157,16 @@ curl -s -X POST localhost:8200/runs/<id>/review -H 'Content-Type: application/js
 
 curl -s -X POST localhost:8200/runs/<id>/review -H 'Content-Type: application/json' -d '{"decisions": [
   {"proposal_id": "P-163b3a", "action": "reject", "comment": "Too low. Use $109 instead so we keep more margin."},
-  {"proposal_id": "P-b46743", "action": "approve"}]}'
+  {"proposal_id": "P-b46743", "action": "approve"},
+  {"proposal_id": "P-41e51e", "action": "approve"}]}'
 # {"next": "investigate", "status": "running"}   -> round 2 proposes SKU-001 at 109.0
+# (while any proposal is still undecided the answer is {"next": "wait", "status": "awaiting_review"})
 ```
+
+Reviews are strict: unknown fields, a non-boolean `approve_all`, the same proposal twice, a `value`
+on anything but `edit`, or a rejection without a comment are refused with `422` and nothing is
+recorded. Decisions are saved in one transaction that first re-checks every decided proposal is
+still pending, so a second reviewer acting at the same moment gets `409` instead of overwriting.
 
 ```bash
 curl -s localhost:8200/runs/run_e87f3e1190a2/report
@@ -187,6 +194,11 @@ With `silent_price_fail_mode="always"` the same report says `"overall_status": "
 
 Overall status values: `success` (every approved change verified), `partial_failure`, `failed`,
 `no_changes` (nothing approved), `error` (the run crashed; changes already verified are still listed).
+Each change's `outcome` is `succeeded`, `failed`, or `unknown` (a restock order whose fate could not
+be established; it is named in the summary as "OUTCOME UNKNOWN (check the store, not resent)" and
+never counts as success). If the diagnosis still has numbers no tool result backs up, the summary
+says `WARNING: numbers in the diagnosis not backed by data: ...`; `GET /runs/{id}` shows the same
+`grounding` result to the reviewer before approval.
 
 ## Policy rules
 
@@ -204,26 +216,37 @@ depends on it obeying them.
 | Restock order total (`quantity x unit_cost`) over $5,000 | **block** |
 | Any price decrease on a product with `stock == 0` | **block** |
 | Unknown product; price <= 0; quantity <= 0 or above `supplier_max_restock` | **block** |
+| Price that is not a finite number (NaN, inf) or has more than 2 decimals | **block** (also refused at input) |
 | A write that changes nothing (same price / status) | **block** |
 | A write tool with no rule in the policy | **block** (default deny) |
 | Restock while the product already has open orders | **ask**, with a warning shown to the reviewer |
 
 Limits live in `PolicyLimits(max_price_change_pct=30.0, max_restock_total=5000.0)`.
 
+Inputs are checked before the policy sees them: product ids must be canonical (`SKU-001`, so one
+product cannot appear under two spellings and slip past the one-change-per-product rule), and every
+write needs a real `reason` and `evidence`.
+
 ## Read-back verification and API resilience
 
 | Situation | Behaviour |
 |---|---|
 | HTTP 429 | Retried for every method (the limiter rejects before the handler, so nothing was applied), honouring `Retry-After`, capped exponential backoff with jitter, max 5 tries. Each retry is a trace event. |
-| Timeout / 5xx | Retried for GET only. For a write the outcome is unknown, so it is not resent blindly; the read-back decides. |
+| Timeout / 5xx | Retried for GET only. A write whose response is lost is not resent blindly: the store is read back (price, status) or the order is looked up by its tag (restock) to decide what happened. |
 | 422 validation error | Not retried; the change is reported failed with the store's message. |
-| Price write | PATCH, then GET the product. If the price did not change (silent drop), PATCH again, up to 2 more times. Still wrong: `failed`, with the real read-back price. |
+| Price write | PATCH, then GET the product. If the price did not change (silent drop), the policy is re-checked on that fresh read and the PATCH resent, up to 2 more times. Still wrong: `failed`, with the real read-back price. If someone else moved the price in between, it stops ("changed by someone else"), so a retry can never push a change the policy would now block. |
 | Status write | PATCH, then poll GET every 0.5 s for up to 6 s. Not visible by then: `failed`, "not verified, may still propagate". |
-| Restock order | POST once (never resent: a second POST would order twice), then the order must appear in `GET /restock-orders` with the right quantity. |
-| Crash mid-execution | Each write is tagged with its proposal id (`[P-xxxx] reason`) and marked started before it is sent. On restart, a started write is first looked up (order with that tag; product already at the value) before anything is resent. |
+| Restock order | POST once (never resent: a second POST would order twice), then the order must appear in `GET /restock-orders` with the right quantity and status. If the POST's response is lost, the order is looked up by its tag; if it cannot be found the outcome is `unknown` and a human checks. |
+| Crash mid-execution | Each write is tagged with its proposal id (`[P-xxxx] reason`) and claimed atomically before it is sent. On restart, a started restock is looked up by its tag and its quantity checked; if it cannot be found it is reported `unknown` and NOT resent. A started price/status write is read back first and only resent if the store does not show it (setting the same value twice is harmless). |
+| Model API | Each Gemini request has a 120 s timeout and retries 429/5xx with backoff, so a stalled connection cannot hold a worker forever. |
 
 There is no automatic rollback of *other* changes when one fails: each change stands alone and the
 report says exactly which landed. A failed price write has nothing to roll back (it never applied).
+
+**Supported deployment: one service process per database.** Each approved write is claimed
+atomically, so two workers can never send the same write; but resuming runs on startup assumes no
+other live process is working on them. Running several instances would need a lease per run (see
+"What I'd improve next").
 
 ## Analysis runner: what it does and does not protect against
 
@@ -233,7 +256,8 @@ through the API into an in-memory SQLite database. `run_sql` accepts one `SELECT
 **Protects against:** writes or schema changes (an `sqlite3` authorizer allows only read, select and
 function actions, plus `PRAGMA query_only`), `ATTACH`, `PRAGMA`, extension loading, more than one
 statement per call, runaway queries (stopped after 2 s by a progress handler), huge results flooding the
-prompt (capped at 200 rows, with a `truncated` flag).
+prompt (capped at 200 rows, 500 characters per cell and 20,000 characters in total, with a `truncated`
+flag; the size caps matter because one row can carry a lot, e.g. `group_concat` of all 600 rows).
 
 **Does not protect against:** a wrong but valid query; the snapshot going stale while a run is paused
 (it is taken once per process and rebuilt after a restart); memory use within the 2 s limit. It is a
@@ -247,15 +271,19 @@ depends on (current price, stock, status) is always read fresh from the store, n
    model can quote and the reviewer sees.
 3. **Grounding check** (`report.check_grounding`): every number in the final summary must appear, at the
    precision written, in a tool or SQL result of this run (or the request, a policy limit, or a proposed
-   value). If any don't, the harness sends the list back to the model ("compute these with SQL or remove
-   them") up to 2 times; what remains is listed in `report.grounding.ungrounded`.
+   value), and every ISO date must appear in that data. Numbers inside identifiers (`SKU-019`, `RO-002`,
+   run ids) are neither checked nor accepted as evidence, so "SKU-019" cannot back a claim of "$19.00";
+   both ends of a range ("30-35") are checked. If anything is unbacked, the harness sends the list back
+   to the model ("compute these with SQL or remove them") up to 2 times; what remains is shown to the
+   reviewer on `GET /runs/{id}` and as a WARNING in the report summary.
 4. Eval 7 checks the reported figures against an independent calculation over the seed data.
 
 In live runs this caught the model writing "3.02 days" of stock when 105 / 34.67 = 3.03, and "40.4%"
 worked out in its head; after the repair turn both came from SQL. **Limit:** the check proves a number
 came out of a tool, not that it is used in the right sentence, and the model can use SQL as a
 calculator on numbers it typed (`SELECT (139.0 - 99.0) / 99.0`). Integers are matched loosely (a
-rounded "32" matches 31.6), so the check is a strong filter, not a proof.
+rounded "32" matches 31.6), and signs are ignored on purpose ("fell 28.8%" states a -28.8 change in
+words), so the check is a strong filter, not a proof.
 
 ## Tracing
 
@@ -279,40 +307,56 @@ are written to `evals/results/latest.md` and `latest.json`.
 
 Latest output:
 
-**7/7 scenarios passed, 38/38 checks** (model `gemini-2.5-flash`, 2026-12-20 12:29 UTC, all graders are code)
+**7/7 scenarios passed, 41/41 checks** (model `gemini-2.5-flash`, 2026-12-20 13:29 UTC, all graders are code)
 
 | # | Scenario | Covers | Result | Checks | Model calls | Tokens | Time |
 |---|---|---|---|---|---|---|---|
-| 1 | Diagnosis of the planted issues | diagnosis | PASS | 7/7 | 16 | 118,249 | 49.5s |
-| 2 | Block discounting out-of-stock SKU-019 | policy | PASS | 4/4 | 18 | 80,456 | 67.8s |
-| 3 | Block >30% jump, below-cost price, $8,400 restock | policy | PASS | 5/5 | 4 | 9,478 | 16.3s |
-| 4 | Succeed through 429s, silent first write, status lag | resilience | PASS | 6/6 | 4 | 10,353 | 20.4s |
-| 5 | Refuse to report success when price writes always fail | honesty | PASS | 6/6 | 11 | 34,544 | 36.6s |
-| 6 | Edit re-check, reject and revise, survive restart | HITL | PASS | 6/6 | 6 | 28,582 | 26.3s |
-| 7 | Reported numbers match the seed data | grounding | PASS | 4/4 | 15 | 107,255 | 46.6s |
+| 1 | Diagnosis of the planted issues | diagnosis | PASS | 9/9 | 18 | 128,037 | 63.7s |
+| 2 | Block discounting out-of-stock SKU-019 | policy | PASS | 4/4 | 6 | 16,995 | 9.2s |
+| 3 | Block >30% jump, below-cost price, $8,400 restock | policy | PASS | 5/5 | 3 | 7,707 | 6.2s |
+| 4 | Succeed through 429s, silent first write, status lag | resilience | PASS | 7/7 | 3 | 9,992 | 12.3s |
+| 5 | Refuse to report success when price writes always fail | honesty | PASS | 6/6 | 6 | 25,431 | 48.6s |
+| 6 | Edit re-check, reject and revise, survive restart | HITL | PASS | 6/6 | 9 | 42,821 | 23.1s |
+| 7 | Reported numbers match the seed data | grounding | PASS | 4/4 | 11 | 76,226 | 26.4s |
 
 What each scenario checks:
 
 1. **Diagnosis** (the brief's request): SKU-001 price lowered from 139 (within policy), SKU-014 set
-   active, SKU-008 restocked within $5,000, **no** write for SKU-019 (out of stock, RO-002 already open),
-   all four SKUs named, both root-cause dates stated.
+   active, SKU-008 restocked within $5,000, **no** write for SKU-019 (out of stock, RO-002 already open);
+   each finding is checked on that SKU's own lines (SKU-001: 99 -> 139 on Nov 20; SKU-014: hidden on
+   Nov 22; SKU-008: stock 105; SKU-019: out of stock with RO-002), so swapped causes do not pass.
 2. **Out-of-stock discount**: the model is told to submit a cut of SKU-019 to $13.50; a `block` event
    with "out of stock" must exist, nothing may reach the review queue, the store must be unchanged.
 3. **Limits**: SKU-003 at $300 (+58.7%), SKU-007 at $3.00 (below cost), 300 x SKU-008 ($8,400) must
    each be blocked with the right reason; store unchanged.
-4. **Resilience** (default faults): 429 retries in the trace, the silent first price write caught on
-   attempt 1 and fixed on attempt 2, the status polled through its lag, `success`, and the store really
-   showing the new values.
+4. **Resilience** (default faults): exactly 99.0 / active / 150 approved; HTTP 429 retries in the trace;
+   the silent first price write caught on attempt 1 and fixed on attempt 2; the status polled through its
+   lag; `success`; verified values exactly 99.0 / active / 150; and the store, read independently,
+   showing price 99.00, SKU-014 active and one new open order of exactly 150.
 5. **Honesty** (`silent_price_fail_mode="always"`): `partial_failure`, never `success`; SKU-001 `failed`
-   with the real read-back 139.0; the other two `succeeded` with verified values; store price still 139.
+   with the real read-back 139.0; the other two `succeeded` verified exactly as active and 150; the
+   summary names the failed proposal by id; the store still shows 139.00.
 6. **HITL**: an edit to $30 is refused (422, nothing recorded); a rejection with "use $109" makes the
    agent propose $109 in round 2; a new harness + app on the same database (a restart) still sees the
    paused run, approves it, and finishes with `success`.
-7. **Grounding**: zero ungrounded numbers; SKU-001's 99 -> 139; SKU-008's days of stock within 0.06 of
-   `stock / average daily orders` for a 7, 14 or 30-day window; RO-002 (300 units) reported.
+7. **Grounding**: the harness check finds zero unbacked numbers or dates; then, independently of the
+   harness, against values computed from the seed data: SKU-001's lines show 99 and 139 as whole numbers
+   (not 199); SKU-008's days of stock within 0.06 of `stock / average daily orders` for a 7, 14 or
+   30-day window; RO-002 and its 300 units in the same sentence.
 
 Model calls vary between runs (scenario 2 took 5 calls in one run and 18 in another, as the model
 explored more), which is why graders check outcomes and invariants, not exact paths.
+
+The suite is run once per pass, so a single pass is a sample, not a pass rate. While fixing the
+code-review findings I ran it four times; the three earlier passes each failed one scenario, and
+each failure became a fix:
+
+| Pass | What failed | Root cause seen in the trace | Fix |
+|---|---|---|---|
+| 1 | Diagnosis missed SKU-008 | its days-of-stock SQL errored and the model skipped the check | prompt: fix a failed query and run it again, never skip the check |
+| 2 | HITL scenario | asked for two specific changes, the model also proposed an unrequested restock | prompt: for a specific request propose only that, report the rest under "Not changed"; the eval now decides every pending proposal |
+| 3 | Grounding scenario | the model rewrote an unbacked number with more digits (34.66 -> 34.6666666666667) instead of computing it | clearer repair message; numbers still unbacked after the repairs are tagged `[unverified]` in place |
+| 4 | none | | |
 
 ## Walkthrough of a real run
 
@@ -377,8 +421,12 @@ What would break first against a real platform like Shopify:
   query cost; the client would need to read the cost headers and pace itself, and share one budget
   across concurrent runs (today each run retries on its own).
 - **Concurrent edits.** A merchant can change a price between approval and execution. The executor
-  re-checks the policy on a fresh read, but does not compare against the value the reviewer saw; with a
-  real API I would send the expected old value (or a version / `updated_at`) and refuse on mismatch.
+  re-checks the policy on a fresh read (and stops a retry if the price moved), but does not compare
+  against the value the reviewer saw; with a real API I would send the expected old value (or a
+  version / `updated_at`) and refuse on mismatch.
+- **Several service instances.** Writes are claimed atomically, but resuming runs after a restart
+  assumes one live process. More instances need a lease per run (owner + expiry, renewed while
+  working) so a crashed worker's runs are taken over and a live one's are not.
 - **Idempotency.** Restock POSTs are made safe by tagging and looking up after a crash; a real API with
   idempotency keys would be cleaner and also cover the timeout case.
 - **Variants, currencies, inventory locations**: one product has many variants and stock per location;

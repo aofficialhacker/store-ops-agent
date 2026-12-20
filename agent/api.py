@@ -66,6 +66,8 @@ def get_run(run_id: str, h: H) -> dict[str, Any]:
         "pending_proposals": [p for p in proposals if p["status"] == "pending"],
         "decided_proposals": [p for p in proposals if p["status"] != "pending"],
         "diagnosis": run["diagnosis"] if run["status"] != "running" else "",
+        # Shown while reviewing: numbers in the diagnosis that no tool result backs up.
+        "grounding": run["grounding"] if run["status"] != "running" else None,
     }
 
 
