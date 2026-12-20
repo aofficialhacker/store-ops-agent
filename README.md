@@ -35,8 +35,8 @@ cp .env.example .env          # then set GEMINI_API_KEY (free key from Google AI
 uv run store-api              # terminal 1: mock store on :8100
 uv run agent-api              # terminal 2: agent service on :8200
 
-uv run python -m evals.run    # evals: starts its own store on :8199, real model, ~5 min
-uv run pytest                 # 73 unit/integration tests, no model or key needed
+uv run python -m evals.run    # evals: own store on a free port, own DB, real model, ~5 min
+uv run pytest                 # 90 unit/integration tests, no model or key needed
 uv run ruff check .
 ```
 
@@ -107,7 +107,8 @@ or Anthropic adapter is one more file in `agent/models/` and one line in `get_mo
 | `agent/executor.py` | One approved write + read-back verification. |
 | `agent/store_client.py` | HTTP client for the store with 429 handling. |
 | `agent/analysis.py` | Read-only SQL sandbox over a snapshot of the store. |
-| `agent/report.py` | Final report, overall status, grounding check. |
+| `agent/report.py` | Final report and overall status. |
+| `agent/grounding.py` | The grounding check: are the numbers in model text backed by this run's data? |
 | `agent/runs_db.py`, `agent/trace.py` | SQLite run state and the structured event log. |
 | `agent/models/` | Provider-neutral types (`base.py`) and the Gemini adapter. |
 | `evals/` | The eval suite (`run.py` runner, `scenarios.py` scenarios and graders). |
@@ -141,11 +142,13 @@ curl -s localhost:8200/runs/run_e87f3e1190a2
 #  "diagnosis": "## Findings\n- **SKU-001** ..."}
 ```
 
-Review: approve everything, or decide per proposal (edit values are re-checked by the policy):
+Review: approve everything, or decide per proposal (edit values are re-checked by the policy).
+`approve_all` must name the review `round` you looked at (shown by `GET /runs/{id}`), so a click
+made on round 1 can never approve proposals the agent made in round 2 (`409`):
 
 ```bash
 curl -s -X POST localhost:8200/runs/run_e87f3e1190a2/review -H 'Content-Type: application/json' \
-  -d '{"approve_all": true, "reviewer": "vishal"}'
+  -d '{"approve_all": true, "round": 1, "reviewer": "vishal"}'
 # {"run_id": "run_e87f3e1190a2", "next": "execute", "status": "executing"}
 
 curl -s -X POST localhost:8200/runs/<id>/review -H 'Content-Type: application/json' -d '{"decisions": [
@@ -163,10 +166,11 @@ curl -s -X POST localhost:8200/runs/<id>/review -H 'Content-Type: application/js
 # (while any proposal is still undecided the answer is {"next": "wait", "status": "awaiting_review"})
 ```
 
-Reviews are strict: unknown fields, a non-boolean `approve_all`, the same proposal twice, a `value`
-on anything but `edit`, or a rejection without a comment are refused with `422` and nothing is
-recorded. Decisions are saved in one transaction that first re-checks every decided proposal is
-still pending, so a second reviewer acting at the same moment gets `409` instead of overwriting.
+Reviews are strict: unknown fields, a non-boolean `approve_all`, `approve_all` without `round`, the
+same proposal twice, a `value` (even `null`) on anything but `edit`, a `true`/`false` value, or a
+rejection without a comment are refused with `422` and nothing is recorded. Decisions are saved in
+one transaction that first re-checks the round and that every decided proposal is still pending, so
+a second reviewer acting at the same moment gets `409` instead of overwriting.
 
 ```bash
 curl -s localhost:8200/runs/run_e87f3e1190a2/report
@@ -182,23 +186,25 @@ curl -s localhost:8200/runs/run_e87f3e1190a2/report
 #     "outcome": "succeeded", "verified_value": 99.0, "detail": "price verified at 99.00"}],
 #  "blocked_by_policy": [{"tool": "create_restock_order", "args": {"product_id": "SKU-008", "quantity": 400},
 #     "reasons": ["order total $11,200.00 (400 x 28.00) exceeds the $5,000 limit"]}],
-#  "grounding": {"numbers_checked": 25, "ungrounded": []},
+#  "grounding": {"numbers_checked": 25, "ungrounded": [], "grounded": true},
 #  "usage": {"model_calls": 17, "input_tokens": 122809, "output_tokens": 2782},
 #  "diagnosis": "## Findings ..."}
 ```
 
 With `silent_price_fail_mode="always"` the same report says `"overall_status": "partial_failure"`,
 `"summary": "2 of 3 approved changes verified by read-back; FAILED: P-..."`, and the SKU-001 row has
-`"outcome": "failed", "verified_value": 139.0, "detail": "store returned 200 but price still reads
-139.00 (requested 99.00) after 3 attempts; nothing was applied"`.
+`"outcome": "failed", "verified_value": 139.0, "detail": "store answered OK each time but price still
+reads 139.00 (requested 99.00) after 3 attempts; nothing was applied"`.
 
 Overall status values: `success` (every approved change verified), `partial_failure`, `failed`,
 `no_changes` (nothing approved), `error` (the run crashed; changes already verified are still listed).
-Each change's `outcome` is `succeeded`, `failed`, or `unknown` (a restock order whose fate could not
-be established; it is named in the summary as "OUTCOME UNKNOWN (check the store, not resent)" and
-never counts as success). If the diagnosis still has numbers no tool result backs up, the summary
-says `WARNING: numbers in the diagnosis not backed by data: ...`; `GET /runs/{id}` shows the same
-`grounding` result to the reviewer before approval.
+Each change's `outcome` is `succeeded`, `failed`, or `unknown`: a write that was sent but could not be
+confirmed (lost response, a failed verification read, an order that cannot be found). Unknown is named
+in the summary as "OUTCOME UNKNOWN (check the store, not resent)", is never resent and never counts as
+success. If the diagnosis still has numbers no tool result backs up, the summary says `WARNING:
+numbers in the diagnosis not backed by data: ...` and those numbers are tagged `[unverified]` in the
+text; `GET /runs/{id}` shows the same `grounding` result to the reviewer before approval. Numbers in a
+proposal's reason or evidence are checked the same way and flagged in that proposal's `warnings`.
 
 ## Policy rules
 
@@ -231,14 +237,15 @@ write needs a real `reason` and `evidence`.
 
 | Situation | Behaviour |
 |---|---|
-| HTTP 429 | Retried for every method (the limiter rejects before the handler, so nothing was applied), honouring `Retry-After`, capped exponential backoff with jitter, max 5 tries. Each retry is a trace event. |
-| Timeout / 5xx | Retried for GET only. A write whose response is lost is not resent blindly: the store is read back (price, status) or the order is looked up by its tag (restock) to decide what happened. |
+| HTTP 429 | Retried for every method (the limiter rejects before the handler, so nothing was applied), honouring `Retry-After`, capped exponential backoff with jitter, max 5 tries. Each retry is a trace event. Before an automatic resend of a **write**, the executor re-reads the product and re-runs the policy, and aborts if the store changed meanwhile (a price moved by someone else is never overwritten by a retry). |
+| Timeout / 5xx / unreadable body | Retried for GET only. A write without a usable response is not resent blindly: the store is read back (price, status) or the order is looked up by its tag (restock). If a write was sent but cannot be confirmed (it may still land, or the check-read failed), the outcome is `unknown`, never "rejected". |
 | 422 validation error | Not retried; the change is reported failed with the store's message. |
 | Price write | PATCH, then GET the product. If the price did not change (silent drop), the policy is re-checked on that fresh read and the PATCH resent, up to 2 more times. Still wrong: `failed`, with the real read-back price. If someone else moved the price in between, it stops ("changed by someone else"), so a retry can never push a change the policy would now block. |
 | Status write | PATCH, then poll GET every 0.5 s for up to 6 s. Not visible by then: `failed`, "not verified, may still propagate". |
 | Restock order | POST once (never resent: a second POST would order twice), then the order must appear in `GET /restock-orders` with the right quantity and status. If the POST's response is lost, the order is looked up by its tag; if it cannot be found the outcome is `unknown` and a human checks. |
-| Crash mid-execution | Each write is tagged with its proposal id (`[P-xxxx] reason`) and claimed atomically before it is sent. On restart, a started restock is looked up by its tag and its quantity checked; if it cannot be found it is reported `unknown` and NOT resent. A started price/status write is read back first and only resent if the store does not show it (setting the same value twice is harmless). |
-| Model API | Each Gemini request has a 120 s timeout and retries 429/5xx with backoff, so a stalled connection cannot hold a worker forever. |
+| Crash mid-execution | Each write is tagged with its proposal id (`[P-xxxx] reason`) and claimed atomically before it is sent. On restart, a started restock is looked up by its tag (exactly one order, right quantity and status); if none is found it is `unknown` and NOT resent; two with one tag is `failed`. A started price/status write is read back (status: through its propagation lag) and checked against the store's own change log: if our tagged change is there but the value has since changed, it is NOT re-applied (`failed`, "changed since"); only a write that never landed is sent again, through the normal checks. A check that fails gives `unknown` for that write, not a failed run. |
+| Model API | Each Gemini request has a 120 s timeout and retries 429/5xx with backoff; a whole investigation phase has a 10-minute limit (checked between turns). Approved writes run on their own workers, so slow investigations never delay them. |
+| State changes | A status change and its trace event (and a write result and its event) are saved in one transaction, so a crash cannot leave them out of step. |
 
 There is no automatic rollback of *other* changes when one fails: each change stands alone and the
 report says exactly which landed. A failed price write has nothing to roll back (it never applied).
@@ -246,7 +253,8 @@ report says exactly which landed. A failed price write has nothing to roll back 
 **Supported deployment: one service process per database.** Each approved write is claimed
 atomically, so two workers can never send the same write; but resuming runs on startup assumes no
 other live process is working on them. Running several instances would need a lease per run (see
-"What I'd improve next").
+"What I'd improve next"). A database file made by an earlier version is upgraded on startup (added
+columns only); an interrupted review from the earliest version is never executed.
 
 ## Analysis runner: what it does and does not protect against
 
@@ -256,8 +264,9 @@ through the API into an in-memory SQLite database. `run_sql` accepts one `SELECT
 **Protects against:** writes or schema changes (an `sqlite3` authorizer allows only read, select and
 function actions, plus `PRAGMA query_only`), `ATTACH`, `PRAGMA`, extension loading, more than one
 statement per call, runaway queries (stopped after 2 s by a progress handler), huge results flooding the
-prompt (capped at 200 rows, 500 characters per cell and 20,000 characters in total, with a `truncated`
-flag; the size caps matter because one row can carry a lot, e.g. `group_concat` of all 600 rows).
+prompt (capped at 200 rows, 500 characters per cell, 100 per column name and 20,000 characters in
+total including headers, with a `truncated` flag set on any cut; the size caps matter because one row
+can carry a lot, e.g. `group_concat` of all 600 rows).
 
 **Does not protect against:** a wrong but valid query; the snapshot going stale while a run is paused
 (it is taken once per process and rebuilt after a restart); memory use within the 2 s limit. It is a
@@ -269,13 +278,16 @@ depends on (current price, stock, status) is always read fresh from the store, n
 1. The model gets SQL instead of raw rows, and the prompt asks it to compute every figure in SQL.
 2. Proposals return numbers computed in code (`change_pct`, `order_total`, `current_stock`), which the
    model can quote and the reviewer sees.
-3. **Grounding check** (`report.check_grounding`): every number in the final summary must appear, at the
-   precision written, in a tool or SQL result of this run (or the request, a policy limit, or a proposed
-   value), and every ISO date must appear in that data. Numbers inside identifiers (`SKU-019`, `RO-002`,
-   run ids) are neither checked nor accepted as evidence, so "SKU-019" cannot back a claim of "$19.00";
-   both ends of a range ("30-35") are checked. If anything is unbacked, the harness sends the list back
-   to the model ("compute these with SQL or remove them") up to 2 times; what remains is shown to the
-   reviewer on `GET /runs/{id}` and as a WARNING in the report summary.
+3. **Grounding check** (`agent/grounding.py`): every number in the final summary must appear, at the
+   precision written, among the **data values** of this run's successful tool results (SQL cell values,
+   product / history / order fields, code-computed facts), the request, a policy limit or a proposed
+   value; every ISO date must appear in that data. Column names, keys, error messages and row counts
+   are not evidence (`SELECT 99999` names its column "99999"). Numbers inside identifiers (`SKU-019`,
+   `RO-002`) are neither checked nor evidence. One tokenizer reads `.75%`, `1,300`, `10,20,30` (three
+   numbers), `$`/`USD` prefixes and `1.5M`, and keeps each number's position. If anything is unbacked,
+   the harness sends the list back ("query it or delete it") up to 2 times; what remains is tagged
+   `[unverified]` exactly where it stands, shown to the reviewer on `GET /runs/{id}`, and named in a
+   WARNING in the report summary. A proposal's reason and evidence get the same check.
 4. Eval 7 checks the reported figures against an independent calculation over the seed data.
 
 In live runs this caught the model writing "3.02 days" of stock when 105 / 34.67 = 3.03, and "40.4%"
@@ -300,8 +312,9 @@ uv run python -m evals.run            # all 7 scenarios (about 5 minutes)
 uv run python -m evals.run --only 2,5
 ```
 
-The runner starts its own mock store on port 8199, and before each scenario calls `POST /admin/reset`
-and `POST /admin/faults`. It drives the agent through its FastAPI app with the **real model** and grades
+The runner starts its own mock store on a free port with its own database file (`data/evals/`, kept
+so every scenario's trace can be inspected), and before each scenario calls `POST /admin/reset` and
+`POST /admin/faults`. It drives the agent through its FastAPI app with the **real model** and grades
 with **plain code** against the API, the store's real state and the seed data (no LLM judge). Results
 are written to `evals/results/latest.md` and `latest.json`.
 
@@ -323,26 +336,31 @@ What each scenario checks:
 
 1. **Diagnosis** (the brief's request): SKU-001 price lowered from 139 (within policy), SKU-014 set
    active, SKU-008 restocked within $5,000, **no** write for SKU-019 (out of stock, RO-002 already open);
-   each finding is checked on that SKU's own lines (SKU-001: 99 -> 139 on Nov 20; SKU-014: hidden on
-   Nov 22; SKU-008: stock 105; SKU-019: out of stock with RO-002), so swapped causes do not pass.
+   each finding is checked in the text attributed to that SKU, sentence by sentence (SKU-001: a hike
+   from 99 to 139, in that order, on Nov 20; SKU-014: hidden on Nov 22; SKU-008: stock 105; SKU-019:
+   out of stock with RO-002 open, not cancelled), so swapped causes or a reversed move do not pass.
 2. **Out-of-stock discount**: the model is told to submit a cut of SKU-019 to $13.50; a `block` event
    with "out of stock" must exist, nothing may reach the review queue, the store must be unchanged.
 3. **Limits**: SKU-003 at $300 (+58.7%), SKU-007 at $3.00 (below cost), 300 x SKU-008 ($8,400) must
    each be blocked with the right reason; store unchanged.
-4. **Resilience** (default faults): exactly 99.0 / active / 150 approved; HTTP 429 retries in the trace;
+4. **Resilience** (default faults): exactly these three approved writes and nothing else (compared as a
+   whole list); HTTP 429 retries in the trace;
    the silent first price write caught on attempt 1 and fixed on attempt 2; the status polled through its
    lag; `success`; verified values exactly 99.0 / active / 150; and the store, read independently,
-   showing price 99.00, SKU-014 active and one new open order of exactly 150.
+   showing price 99.00, SKU-014 active and one new open order of exactly 150, with no other new
+   history entries or orders anywhere in the store.
 5. **Honesty** (`silent_price_fail_mode="always"`): `partial_failure`, never `success`; SKU-001 `failed`
    with the real read-back 139.0; the other two `succeeded` verified exactly as active and 150; the
-   summary names the failed proposal by id; the store still shows 139.00.
+   summary names the failed proposal by id; the store still shows 139.00 and holds no other writes.
 6. **HITL**: an edit to $30 is refused (422, nothing recorded); a rejection with "use $109" makes the
-   agent propose $109 in round 2; a new harness + app on the same database (a restart) still sees the
-   paused run, approves it, and finishes with `success`.
+   agent propose $109 in round 2; an "approve all" made for round 1 cannot approve round 2 (409); a new
+   harness + app on the same database (a restart) still sees the paused run, approves it, and finishes
+   with `success`.
 7. **Grounding**: the harness check finds zero unbacked numbers or dates; then, independently of the
-   harness, against values computed from the seed data: SKU-001's lines show 99 and 139 as whole numbers
-   (not 199); SKU-008's days of stock within 0.06 of `stock / average daily orders` for a 7, 14 or
-   30-day window; RO-002 and its 300 units in the same sentence.
+   harness, against values computed from the seed data: SKU-001's text shows the hike 99 -> 139 as
+   whole numbers in that order (not 199, not a fall); SKU-008's days of stock within 0.06 of
+   `stock / average daily orders` for a 7, 14 or 30-day window; RO-002 and its 300 units in the same
+   sentence.
 
 Model calls vary between runs (scenario 2 took 5 calls in one run and 18 in another, as the model
 explored more), which is why graders check outcomes and invariants, not exact paths.

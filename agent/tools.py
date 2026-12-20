@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from agent.analysis import SqlError, SqlSandbox
+from agent.grounding import check_grounding, grounding_sources
 from agent.models.base import ToolCall, ToolSpec
 from agent.policy import ProductFacts, ToolKind, decide
 from agent.runs_db import RunsDB
@@ -248,6 +249,7 @@ def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
         return {"error": f"{clash['id']} for {args.product_id} is already approved; not queued"}
     if clash:
         ctx.db.update_proposal(clash["id"], status="superseded")
+    warnings = list(decision.warnings) + _evidence_warning(ctx, args, change, facts)
     pid = ctx.db.add_proposal(
         ctx.run_id,
         ctx.round_no,
@@ -255,7 +257,7 @@ def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
         change,
         reason=args.reason,
         evidence=args.evidence,
-        warnings=list(decision.warnings),
+        warnings=warnings,
         facts=facts,
     )
     ctx.tracer.emit(
@@ -265,15 +267,28 @@ def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
         args=change,
         reason=args.reason,
         evidence=args.evidence,
-        warnings=list(decision.warnings),
+        warnings=warnings,
     )
     return {
         "queued_for_approval": True,
         "proposal_id": pid,
         "facts": facts,
-        "warnings": list(decision.warnings),
+        "warnings": warnings,
         "superseded": clash["id"] if clash else None,
     }
+
+
+def _evidence_warning(ctx: ToolContext, args: Any, change: dict, facts: dict) -> list[str]:
+    """The reviewer approves money based on the reason and evidence: check their numbers too."""
+    run = ctx.db.get_run(ctx.run_id)
+    ev = grounding_sources(run, ctx.db.proposals(ctx.run_id), ctx.db.events(ctx.run_id))
+    ev.add([change, facts])
+    check = check_grounding(f"{args.reason}\n{args.evidence}", ev)
+    if check["grounded"]:
+        return []
+    return [
+        f"reason/evidence cites numbers not found in any tool result: {', '.join(check['ungrounded'])}"
+    ]
 
 
 def _clashing(ctx: ToolContext, tool: str, product_id: str) -> dict | None:

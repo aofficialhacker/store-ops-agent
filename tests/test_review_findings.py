@@ -11,10 +11,11 @@ from test_harness import FINAL, SQL, FakeTime, W, make, start
 from agent import review as review_mod
 from agent.analysis import SqlSandbox
 from agent.executor import Executor
+from agent.grounding import check_grounding
 from agent.loop import Harness
 from agent.models.base import ToolCall
 from agent.policy import ProductFacts, decide
-from agent.report import build_report, check_grounding
+from agent.report import build_report
 from agent.runs_db import RunsDB
 from agent.store_client import StoreClient, StoreError
 from agent.tools import ToolContext, dispatch
@@ -45,7 +46,7 @@ def test_stale_review_is_refused(monkeypatch):
         return planned
 
     monkeypatch.setattr(review_mod, "_validate", validate_then_someone_else_rejects)
-    resp = api.post(f"/runs/{run_id}/review", json={"approve_all": True})
+    resp = api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1})
     assert resp.status_code == 409
     assert db.proposals(run_id, "pending")[0]["id"] == pend["update_status"]  # nothing recorded
 
@@ -54,8 +55,12 @@ def test_stale_review_is_refused(monkeypatch):
 @pytest.mark.parametrize(
     "body",
     [
-        {"approve_all": True, "decision": [{"proposal_id": "x", "action": "reject"}]},  # typo
-        {"approve_all": "yes"},  # not a real boolean
+        {
+            "approve_all": True,
+            "round": 1,
+            "decision": [{"proposal_id": "x", "action": "reject"}],
+        },  # typo
+        {"approve_all": "yes", "round": 1},  # not a real boolean
     ],
 )
 def test_malformed_review_is_refused(body):
@@ -88,7 +93,7 @@ def test_review_is_all_or_nothing(monkeypatch):
 
     monkeypatch.setattr(review_mod, "_next_phase", crash)
     with pytest.raises(RuntimeError):
-        api.post(f"/runs/{run_id}/review", json={"approve_all": True})
+        api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1})
     assert len(db.proposals(run_id, "pending")) == 2
     assert db.get_run(run_id)["status"] == "awaiting_review"
 
@@ -146,20 +151,20 @@ class FlakyClient(StoreClient):
         self.mode = mode
         self.calls = 0
 
-    def set_price(self, product_id, price, reason):
+    def set_price(self, product_id, price, reason, before_retry=None):
         self.calls += 1
-        out = super().set_price(product_id, price, reason)
+        out = super().set_price(product_id, price, reason, before_retry)
         if self.mode == "someone_else" and self.calls == 1:  # after the silent first drop
             super().set_price(product_id, 160.0, "colleague")
         return out
 
-    def create_restock(self, product_id, quantity, reason):
+    def create_restock(self, product_id, quantity, reason, before_retry=None):
         if self.mode == "timeout_after_create":
             super().create_restock(product_id, quantity, reason)
             raise StoreError(0, "ReadTimeout (write outcome unknown)")
         if self.mode == "timeout_before_create":
             raise StoreError(0, "ConnectTimeout (write outcome unknown)")
-        return super().create_restock(product_id, quantity, reason)
+        return super().create_restock(product_id, quantity, reason, before_retry)
 
 
 def _executor(mode, silent="first_write"):

@@ -2,10 +2,12 @@
 
 Retry rules (why they differ by method):
 - 429 is retried for every method: the store's rate limiter rejects the request before the
-  handler runs, so nothing was applied and a retry cannot double-apply.
+  handler runs, so nothing was applied and a retry cannot double-apply. For a write, the
+  caller's `before_retry` check runs right before each resend (the executor re-reads the
+  product and re-runs the policy there, and raises to abort if the store changed meanwhile).
 - Timeouts, connection errors and 5xx are retried only for GET. For a write the outcome is
   unknown (it may have been applied), so we do not resend blindly; the executor's read-back
-  decides what actually happened.
+  decides what actually happened. An unreadable response body is treated the same way.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from typing import Any
 import httpx
 
 RetryHook = Callable[[str, str, int, float, str], None]  # method, path, attempt, wait_s, why
+Retry = Callable[[], None] | None  # a write's check before an automatic resend
 
 
 class StoreError(Exception):
@@ -59,7 +62,13 @@ class StoreClient:
             self.on_retry(method, path, attempt, wait, why)
         self._sleep(wait)
 
-    def request(self, method: str, path: str, **kwargs: Any) -> Any:
+    def request(
+        self,
+        method: str,
+        path: str,
+        before_retry: Callable[[], None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
         last = "no attempt made"
         for attempt in range(1, self._max_attempts + 1):
             final = attempt == self._max_attempts
@@ -75,12 +84,17 @@ class StoreClient:
                 last = f"HTTP {resp.status_code}"
                 if final:
                     break
-                wait = self._backoff(attempt, resp.headers.get("Retry-After"))
-                self._retry(method, path, attempt, wait, last)
+                self._retry(
+                    method,
+                    path,
+                    attempt,
+                    self._backoff(attempt, resp.headers.get("Retry-After")),
+                    last,
+                )
+                if before_retry is not None:
+                    before_retry()  # may raise to abort the resend
                 continue
-            if resp.status_code >= 400:
-                raise StoreError(resp.status_code, _detail(resp))
-            return resp.json()
+            return _body(resp)
         raise StoreError(429 if last == "HTTP 429" else 0, f"gave up after {attempt} tries: {last}")
 
     # Reads
@@ -99,18 +113,26 @@ class StoreClient:
     def restock_orders(self, **params: Any) -> list[dict]:
         return self.request("GET", "/restock-orders", params=_clean(params))
 
-    # Writes
-    def set_price(self, product_id: str, price: float, reason: str) -> dict:
+    # Writes (before_retry: see the module docstring)
+    def set_price(
+        self, product_id: str, price: float, reason: str, before_retry: Retry = None
+    ) -> dict:
         body = {"price": price, "reason": reason}
-        return self.request("PATCH", f"/products/{product_id}/price", json=body)
+        path = f"/products/{product_id}/price"
+        return self.request("PATCH", path, before_retry=before_retry, json=body)
 
-    def set_status(self, product_id: str, status: str, reason: str) -> dict:
+    def set_status(
+        self, product_id: str, status: str, reason: str, before_retry: Retry = None
+    ) -> dict:
         body = {"status": status, "reason": reason}
-        return self.request("PATCH", f"/products/{product_id}/status", json=body)
+        path = f"/products/{product_id}/status"
+        return self.request("PATCH", path, before_retry=before_retry, json=body)
 
-    def create_restock(self, product_id: str, quantity: int, reason: str) -> dict:
+    def create_restock(
+        self, product_id: str, quantity: int, reason: str, before_retry: Retry = None
+    ) -> dict:
         body = {"product_id": product_id, "quantity": quantity, "reason": reason}
-        return self.request("POST", "/restock-orders", json=body)
+        return self.request("POST", "/restock-orders", before_retry=before_retry, json=body)
 
     # Admin (evals only)
     def admin_reset(self) -> dict:
@@ -118,6 +140,15 @@ class StoreClient:
 
     def admin_faults(self, **faults: Any) -> dict:
         return self.request("POST", "/admin/faults", json=faults)
+
+
+def _body(resp: httpx.Response) -> Any:
+    if resp.status_code >= 400:
+        raise StoreError(resp.status_code, _detail(resp))
+    try:
+        return resp.json()
+    except ValueError as exc:  # e.g. an empty 200: for a write, the outcome is unknown
+        raise StoreError(0, f"unreadable response body (HTTP {resp.status_code})") from exc
 
 
 def _clean(params: dict[str, Any]) -> dict[str, Any]:

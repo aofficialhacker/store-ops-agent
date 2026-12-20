@@ -109,12 +109,15 @@ class SqlSandbox:
                 raise SqlError(why) from exc
             finally:
                 self._conn.set_progress_handler(None, 0)
-        columns = [d[0] for d in cur.description or []]
-        truncated = len(rows) > self.max_rows
+        columns = [_cap_cell(d[0], 100) for d in cur.description or []]
+        truncated = len(rows) > self.max_rows or any(
+            c != d[0] for c, d in zip(columns, cur.description or [], strict=False)
+        )
         kept: list[list[Any]] = []
-        size = 0
+        size = len(json.dumps(columns)) + 100  # headers and the result's own keys count too
         for row in rows[: self.max_rows]:
             capped = [_cap_cell(v, self.max_cell_chars) for v in row]
+            truncated = truncated or capped != list(row)
             size += len(json.dumps(capped, default=str))
             if size > self.max_result_chars:  # one row can hold a lot (group_concat)
                 truncated = True

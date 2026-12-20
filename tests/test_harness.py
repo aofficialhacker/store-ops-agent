@@ -93,7 +93,10 @@ def test_full_run_blocks_unsafe_writes_and_verifies_approved_ones():
         assert len(run["pending_proposals"]) == 3  # the $8,400 order and SKU-019 discount blocked
         assert api.get(f"/runs/{run_id}/report").status_code == 409
 
-        assert api.post(f"/runs/{run_id}/review", json={"approve_all": True}).status_code == 200
+        assert (
+            api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1}).status_code
+            == 200
+        )
         report = api.get(f"/runs/{run_id}/report").json()
         assert report["overall_status"] == "success"
         verified = {c["product_id"]: c["verified_value"] for c in report["changes"]}
@@ -119,7 +122,7 @@ def test_silent_failure_is_never_reported_as_success():
     faults = FaultConfig(rate_limit_every=0, silent_price_fail_mode="always", status_lag_seconds=0)
     with make(DIAGNOSE_AND_PROPOSE, faults)[0] as api:
         run_id = start(api)
-        api.post(f"/runs/{run_id}/review", json={"approve_all": True})
+        api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1})
         report = api.get(f"/runs/{run_id}/report").json()
         assert report["overall_status"] == "partial_failure"
         price = next(c for c in report["changes"] if c["product_id"] == "SKU-001")
@@ -165,7 +168,7 @@ def test_edit_is_rechecked_by_policy_and_reject_sends_the_agent_back():
         assert run["status"] == "awaiting_review"
         assert run["pending_proposals"][0]["args"]["price"] == 109.0
 
-        api.post(f"/runs/{run_id}/review", json={"approve_all": True})
+        api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 2})
         report = api.get(f"/runs/{run_id}/report").json()
         assert report["overall_status"] == "success"
         reviews = sorted((c["product_id"], c["review"]) for c in report["changes"])
@@ -183,8 +186,11 @@ def test_rejection_needs_a_comment_and_review_needs_a_paused_run():
         pid = api.get(f"/runs/{run_id}").json()["pending_proposals"][0]["id"]
         bad = {"decisions": [{"proposal_id": pid, "action": "reject"}]}
         assert api.post(f"/runs/{run_id}/review", json=bad).status_code == 422
-        api.post(f"/runs/{run_id}/review", json={"approve_all": True})
-        assert api.post(f"/runs/{run_id}/review", json={"approve_all": True}).status_code == 409
+        api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1})
+        assert (
+            api.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1}).status_code
+            == 409
+        )
 
 
 def test_paused_run_survives_a_restart(tmp_path):
@@ -200,7 +206,7 @@ def test_paused_run_survives_a_restart(tmp_path):
     h2.submit = lambda fn, rid: fn(rid)
     with TestClient(create_app(h2)) as api2:
         assert api2.get(f"/runs/{run_id}").json()["status"] == "awaiting_review"
-        api2.post(f"/runs/{run_id}/review", json={"approve_all": True})
+        api2.post(f"/runs/{run_id}/review", json={"approve_all": True, "round": 1})
         assert api2.get(f"/runs/{run_id}/report").json()["overall_status"] == "success"
 
 

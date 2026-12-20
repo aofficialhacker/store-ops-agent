@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS events (
   payload TEXT NOT NULL, PRIMARY KEY (run_id, seq)
 );
 """
+# Columns added after the first version; _migrate adds them to older database files.
+_ADDED_COLUMNS = (
+    ("proposals", "facts", "TEXT NOT NULL DEFAULT '{}'"),
+    ("runs", "grounding", "TEXT"),
+)
 _JSON_COLUMNS = (
     "messages",
     "grounding",
@@ -61,10 +66,44 @@ class RunsDB:
         self._lock = threading.RLock()
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring a database made by an earlier version up to date (additive only)."""
+        with self.transaction():
+            for table, column, ddl in _ADDED_COLUMNS:
+                have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                if column not in have:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            # Earlier versions had a transient "reviewing" status. Its decisions may be half
+            # saved, so never execute it: send it back to review if anything is still pending.
+            for row in self._conn.execute(
+                "SELECT id FROM runs WHERE status = 'reviewing'"
+            ).fetchall():
+                pending = self._conn.execute(
+                    "SELECT 1 FROM proposals WHERE run_id = ? AND status = 'pending'", (row["id"],)
+                ).fetchone()
+                status, error = (
+                    ("awaiting_review", None)
+                    if pending
+                    else ("failed", "interrupted review from an earlier version; start a new run")
+                )
+                self._conn.execute(
+                    "UPDATE runs SET status = ?, stage = ?, error = ? WHERE id = ?",
+                    (status, "awaiting_review" if pending else "done", error, row["id"]),
+                )
 
     def _exec(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         with self._lock:
             return self._conn.execute(sql, params)
+
+    def _one(self, sql: str, params: tuple = ()) -> sqlite3.Row | None:
+        with self._lock:  # fetch under the lock: a cursor read later could see uncommitted rows
+            return self._conn.execute(sql, params).fetchone()
+
+    def _all(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -90,7 +129,7 @@ class RunsDB:
         return run_id
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        row = self._exec("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        row = self._one("SELECT * FROM runs WHERE id = ?", (run_id,))
         return _decode(row) if row else None
 
     def update_run(self, run_id: str, **fields: Any) -> None:
@@ -100,7 +139,7 @@ class RunsDB:
 
     def runs_with_status(self, *statuses: str) -> list[str]:
         marks = ", ".join("?" * len(statuses))
-        rows = self._exec(f"SELECT id FROM runs WHERE status IN ({marks})", statuses).fetchall()
+        rows = self._all(f"SELECT id FROM runs WHERE status IN ({marks})", statuses)
         return [r["id"] for r in rows]
 
     # Proposals
@@ -128,7 +167,7 @@ class RunsDB:
         sql, params = "SELECT * FROM proposals WHERE run_id = ?", (run_id,)
         if status:
             sql, params = sql + " AND status = ?", (run_id, status)
-        return [_decode(r) for r in self._exec(sql + " ORDER BY created_at", params).fetchall()]
+        return [_decode(r) for r in self._all(sql + " ORDER BY created_at", params)]
 
     def claim_write(self, proposal_id: str) -> bool:
         """Atomically mark an approved write as started. Only one worker can ever win it."""
@@ -156,8 +195,8 @@ class RunsDB:
             )
 
     def events(self, run_id: str) -> list[dict[str, Any]]:
-        rows = self._exec("SELECT * FROM events WHERE run_id = ? ORDER BY seq", (run_id,))
-        return [_decode(r) for r in rows.fetchall()]
+        rows = self._all("SELECT * FROM events WHERE run_id = ? ORDER BY seq", (run_id,))
+        return [_decode(r) for r in rows]
 
 
 def _encode(value: Any) -> Any:

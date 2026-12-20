@@ -1,7 +1,9 @@
 """One command: `uv run python -m evals.run [--only 2,5]`.
 
-Starts its own mock store on port 8199, runs every scenario against the real model through the
-agent's FastAPI app, grades with code, prints a table and writes evals/results/latest.{md,json}.
+Starts its own mock store on a free port, runs every scenario against the real model through
+the agent's FastAPI app (with its own database file under data/evals/), grades with code,
+prints a table and writes evals/results/latest.{md,json}. Two runs at once cannot share a store
+or a database.
 """
 
 from __future__ import annotations
@@ -9,10 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -27,55 +31,44 @@ from agent.store_client import StoreClient
 from evals.context import EvalContext
 from evals.scenarios import SCENARIOS
 
-PORT = 8199
-STORE_URL = f"http://127.0.0.1:{PORT}"
-DB_PATH = Path("data/evals.db")
 RESULTS = Path("evals/results")
 
 
-def start_store() -> subprocess.Popen:
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def start_store() -> tuple[subprocess.Popen, str]:
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
     env = {
         **os.environ,
         "STORE_RATE_LIMIT_EVERY": "7",
         "STORE_SILENT_PRICE_FAIL_MODE": "first_write",
         "STORE_STATUS_LAG_SECONDS": "2.0",
     }
-    try:  # never reset a store we did not start
-        httpx.get(f"{STORE_URL}/health", timeout=1.0)
-        raise RuntimeError(f"port {PORT} is already in use; stop that process and retry")
-    except httpx.TransportError:
-        pass
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "store_api.app:app",
-            "--port",
-            str(PORT),
-            "--log-level",
-            "warning",
-        ],
-        env=env,
-    )
+    cmd = [sys.executable, "-m", "uvicorn", "store_api.app:app", "--port", str(port)]
+    proc = subprocess.Popen([*cmd, "--log-level", "warning"], env=env)
     for _ in range(60):
-        if proc.poll() is not None:
-            raise RuntimeError(f"mock store exited with code {proc.returncode}")
+        if proc.poll() is not None:  # it could not bind: never talk to someone else's server
+            raise RuntimeError(f"mock store exited with code {proc.returncode} (port {port})")
         try:
-            httpx.get(f"{STORE_URL}/health", timeout=1.0).raise_for_status()
-            return proc
+            httpx.get(f"{url}/health", timeout=1.0).raise_for_status()
+            return proc, url
         except httpx.HTTPError:
             time.sleep(0.5)
     proc.kill()
     raise RuntimeError("mock store did not start")
 
 
-def make_api() -> TestClient:
+def make_api(store_url: str, db_path: Path) -> TestClient:
     settings = load_settings()
     harness = Harness(
         get_model(settings),
-        RunsDB(DB_PATH),
-        httpx.Client(base_url=STORE_URL, timeout=10.0),
+        RunsDB(db_path),
+        httpx.Client(base_url=store_url, timeout=10.0),
         max_steps=settings.max_agent_steps,
     )
     return TestClient(create_app(harness))
@@ -92,10 +85,11 @@ def usage(ctx: EvalContext, run_ids: list[str]) -> tuple[int, int]:
     return calls, tokens
 
 
-def run_all(only: set[int] | None) -> list[dict]:
+def run_all(only: set[int] | None, store_url: str, db_path: Path) -> list[dict]:
     results = []
-    with make_api() as api:
-        ctx = EvalContext(api=api, store=StoreClient.connect(STORE_URL), new_api=make_api)
+    new_api = partial(make_api, store_url, db_path)  # same store and DB: a "restarted" server
+    with new_api() as api:
+        ctx = EvalContext(api=api, store=StoreClient.connect(store_url), new_api=new_api)
         for sc in SCENARIOS:
             if only and sc.id not in only:
                 continue
@@ -169,13 +163,13 @@ def main() -> int:
     parser.add_argument("--only", help="comma-separated scenario ids, e.g. 2,5")
     args = parser.parse_args()
     only = {int(x) for x in args.only.split(",")} if args.only else None
-    for suffix in ("", "-wal", "-shm"):
-        Path(f"{DB_PATH}{suffix}").unlink(missing_ok=True)
-    store = start_store()
+    db_path = Path("data/evals") / f"{datetime.now(UTC):%Y%m%d-%H%M%S}-{os.getpid()}.db"
+    store, store_url = start_store()
     try:
-        results = run_all(only)
+        results = run_all(only, store_url, db_path)
     finally:
         store.terminate()
+    print(f"run database (traces of every scenario): {db_path}")
     model = load_settings().gemini_model
     md = to_markdown(results, model)
     RESULTS.mkdir(parents=True, exist_ok=True)

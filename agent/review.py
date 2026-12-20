@@ -11,7 +11,15 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+)
 
 from agent.models.base import Message
 from agent.policy import ProductFacts, decide
@@ -28,7 +36,8 @@ class ReviewDecision(BaseModel):
 
     proposal_id: str
     action: Literal["approve", "edit", "reject"]
-    value: float | int | str | None = None  # the new price / status / quantity, for "edit" only
+    # The new price / status / quantity, for "edit" only. Strict types: true/false is not a number.
+    value: StrictInt | StrictFloat | StrictStr | None = None
     comment: str = ""
 
 
@@ -37,6 +46,9 @@ class ReviewRequest(BaseModel):
 
     decisions: list[ReviewDecision] = []
     approve_all: StrictBool = False  # approve every pending proposal not named in `decisions`
+    # The review round the reviewer looked at (GET /runs/{id} shows it). Required with
+    # approve_all, so a click on round 1 can never approve proposals made in round 2.
+    round: StrictInt | None = None
     reviewer: str = "reviewer"
 
 
@@ -77,7 +89,7 @@ def _check_decision(d: ReviewDecision, pending: dict[str, dict]) -> dict:
         raise ReviewError(422, f"{d.proposal_id}: a rejection needs a comment for the agent")
     if d.action == "edit" and d.value is None:
         raise ReviewError(422, f"{d.proposal_id}: an edit needs a value")
-    if d.action != "edit" and d.value is not None:
+    if d.action != "edit" and "value" in d.model_fields_set:  # even an explicit null
         raise ReviewError(422, f"{d.proposal_id}: a value is only allowed with action 'edit'")
     return p
 
@@ -107,14 +119,23 @@ def apply_review(db: RunsDB, client: StoreClient, run_id: str, req: ReviewReques
         raise ReviewError(404, "run not found")
     if run["status"] != "awaiting_review":
         raise ReviewError(409, f"run is {run['status']}, not awaiting_review")
+    if req.approve_all and req.round is None:
+        raise ReviewError(422, 'approve_all needs the review round you looked at, e.g. "round": 1')
+    if req.round is not None and req.round != run["round"]:
+        raise ReviewError(
+            409, f"you reviewed round {req.round}, the run is now at round {run['round']}"
+        )
     pending = {p["id"]: p for p in db.proposals(run_id, "pending")}
     planned = _validate(req, pending, client)  # may read the store; done outside the transaction
 
     with db.transaction():
         run = db.get_run(run_id)
         still_pending = {p["id"] for p in db.proposals(run_id, "pending")}
-        if run["status"] != "awaiting_review" or any(
-            p["id"] not in still_pending for _, p, _ in planned
+        stale_round = req.round is not None and req.round != run["round"]
+        if (
+            run["status"] != "awaiting_review"
+            or stale_round
+            or any(p["id"] not in still_pending for _, p, _ in planned)
         ):
             raise ReviewError(409, "this run was reviewed by another request; reload and retry")
         _record(db, run_id, req.reviewer, planned)

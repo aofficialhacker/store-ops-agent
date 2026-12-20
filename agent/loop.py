@@ -19,11 +19,12 @@ from functools import partial
 import httpx
 
 from agent.analysis import SqlSandbox
-from agent.executor import Executor, check_order, find_tagged_order
+from agent.executor import Executor, check_orders, find_tagged_orders, tagged_change
+from agent.grounding import check_grounding, grounding_sources, mark_unverified
 from agent.models.base import Message, ModelClient
-from agent.report import build_report, check_grounding, grounding_sources, mark_unverified
+from agent.report import build_report
 from agent.runs_db import RunsDB
-from agent.store_client import StoreClient
+from agent.store_client import StoreClient, StoreError
 from agent.tools import WRITE_FIELD, ToolContext, dispatch, tool_specs
 from agent.trace import Tracer
 
@@ -77,18 +78,23 @@ class Harness:
         max_steps: int = 25,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        max_seconds: float = 600.0,
     ) -> None:
         self.model = model
         self.db = db
         self.http = store_http
         self.max_steps = max_steps
+        self.max_seconds = max_seconds  # overall limit for one investigation phase
         self.sleep = sleep
         self.clock = clock
         self._sandboxes: dict[str, SqlSandbox] = {}
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="run")
+        # Separate workers: slow investigations can never delay already-approved writes.
+        self._investigations = ThreadPoolExecutor(max_workers=4, thread_name_prefix="investigate")
+        self._executions = ThreadPoolExecutor(max_workers=2, thread_name_prefix="execute")
 
     def submit(self, fn: Callable[[str], None], run_id: str) -> None:
-        self._pool.submit(fn, run_id)
+        is_execute = getattr(fn, "func", fn) == self.execute
+        (self._executions if is_execute else self._investigations).submit(fn, run_id)
 
     def _client(self, tracer: Tracer) -> StoreClient:
         return StoreClient(self.http, sleep=self.sleep, on_retry=tracer.store_retry_hook)
@@ -112,27 +118,34 @@ class Harness:
             messages = [Message.from_dict(m) for m in run["messages"]]
             if not messages:
                 messages = [Message("user", text=run["request"])]
-            text, grounding = self._grounded_summary(ctx, messages)
+            deadline = self.clock() + self.max_seconds
+            text, grounding = self._grounded_summary(ctx, messages, deadline)
             self.db.update_run(
                 run_id,
                 messages=[m.to_dict() for m in messages],
                 diagnosis=text,
                 grounding=grounding,
             )
-            if self.db.proposals(run_id, "pending"):
-                tracer.emit("awaiting_review", pending=len(self.db.proposals(run_id, "pending")))
-                self.db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
-            else:
-                self.db.update_run(run_id, status="executing", stage="executing")
+            pending = self.db.proposals(run_id, "pending")
+            with self.db.transaction():  # the event and the status it announces, together
+                if pending:
+                    tracer.emit("awaiting_review", pending=len(pending))
+                    self.db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
+                else:
+                    self.db.update_run(run_id, status="executing", stage="executing")
+            if not pending:
                 self.execute(run_id)
         except Exception as exc:  # noqa: BLE001 - a background run must record any failure
             self.fail(run_id, exc)
 
-    def _grounded_summary(self, ctx: ToolContext, messages: list[Message]) -> tuple[str, dict]:
+    def _grounded_summary(
+        self, ctx: ToolContext, messages: list[Message], deadline: float
+    ) -> tuple[str, dict]:
         """Run the agent; if its summary has numbers no tool returned, send them back (max 2x).
 
-        Returns the summary and the last grounding check, which the reviewer sees on the run."""
-        text = self._agent_turns(ctx, messages)
+        Returns the summary and the last grounding check, which the reviewer sees on the run.
+        Only the model's words are checked; a harness note (step or time limit) is added after."""
+        text, note = self._agent_turns(ctx, messages, deadline)
         for attempt in range(GROUNDING_REPAIRS + 1):
             run = self.db.get_run(ctx.run_id)
             sources = grounding_sources(
@@ -140,19 +153,26 @@ class Harness:
             )
             check = check_grounding(text, sources)
             ctx.tracer.emit("grounding_check", attempt=attempt, **check)
-            if not check["ungrounded"] or attempt == GROUNDING_REPAIRS:
+            if check["grounded"] or note or attempt == GROUNDING_REPAIRS:
                 break
             messages.append(
                 Message("user", text=GROUNDING_REPAIR.format(", ".join(check["ungrounded"])))
             )
-            text = self._agent_turns(ctx, messages)
+            text, note = self._agent_turns(ctx, messages, deadline)
         if not check["grounded"]:  # still unbacked after the repairs: flag them where they stand
-            text = mark_unverified(text, check["ungrounded"])
-        return text, check
+            text = mark_unverified(text, sources)
+        return (f"{note}\n{text}" if note else text), check
 
-    def _agent_turns(self, ctx: ToolContext, messages: list[Message]) -> str:
+    def _agent_turns(
+        self, ctx: ToolContext, messages: list[Message], deadline: float
+    ) -> tuple[str, str]:
+        """Model turns until a final answer. Returns (the model's text, a harness stop note)."""
         specs = tool_specs()
         for step in range(self.max_steps):
+            if self.clock() > deadline:
+                return _last_text(
+                    messages
+                ), f"[Stopped: time limit of {self.max_seconds:.0f}s reached.]"
             with ctx.tracer.timed() as t:
                 reply = self.model.complete(SYSTEM_PROMPT, messages, specs)
             msg = reply.message
@@ -168,15 +188,15 @@ class Harness:
             )
             messages.append(msg)
             if not msg.tool_calls:
-                return msg.text
+                return msg.text, ""
             for call in msg.tool_calls:
                 result = dispatch(ctx, call)
                 messages.append(
                     Message("tool", tool_call_id=call.id, tool_name=call.name, result=result)
                 )
             self.db.update_run(ctx.run_id, messages=[m.to_dict() for m in messages])
-        last = next((m.text for m in reversed(messages) if m.role == "assistant" and m.text), "")
-        return f"[Stopped: step limit of {self.max_steps} reached before a final summary.]\n{last}"
+        note = f"[Stopped: step limit of {self.max_steps} reached before a final summary.]"
+        return _last_text(messages), note
 
     # Phase 2: execute approved changes, verify, report
     def execute(self, run_id: str, recovering: bool = False) -> None:
@@ -190,11 +210,15 @@ class Harness:
             for p in approved:
                 if p["result"]:
                     continue
-                result = self._run_write(p, client, executor, recovering)
+                try:
+                    result = self._run_write(p, client, executor, recovering)
+                except StoreError as exc:  # could not even check this one: say so, keep going
+                    result = _unknown(p, f"could not check this write after a restart ({exc})")
                 if result is None:
                     continue  # claimed by another worker, which records its own result
-                self.db.update_proposal(p["id"], result=result)
-                tracer.emit("write_result", proposal_id=p["id"], **result)
+                with self.db.transaction():  # the result and its trace event, together
+                    self.db.update_proposal(p["id"], result=result)
+                    tracer.emit("write_result", proposal_id=p["id"], **result)
             approved_ids = {p["id"] for p in approved}
             fresh = [q for q in self.db.proposals(run_id) if q["id"] in approved_ids]
             if all(q["result"] for q in fresh):  # else the worker that claimed a write finishes
@@ -218,43 +242,73 @@ class Harness:
         return asdict(executor.execute(p["tool"], tagged))
 
     def _reconcile_after_restart(self, client: StoreClient, p: dict, args: dict) -> dict | None:
-        """A write was started before a crash. Find out what happened; never re-order stock.
+        """A write was started before a crash. Find out what happened from the store itself.
 
-        Returns a result, or None when a price/status write did not land (safe to send again)."""
-        pid, field = args["product_id"], WRITE_FIELD[p["tool"]]
-        base = {"tool": p["tool"], "args": args, "attempts": 0, "steps": ["checked after restart"]}
+        Never re-orders stock, and never re-applies a value the store's audit log shows we
+        already applied (someone may have changed it since). Returns a result, or None when a
+        price/status write never landed (then it is sent again, through the normal checks)."""
+        pid, field, tag = args["product_id"], WRITE_FIELD[p["tool"]], f"[{p['id']}]"
+        base = {"tool": p["tool"], "args": args, "attempts": 0, "lost_responses": 0}
         if p["tool"] == "create_restock_order":
-            order = find_tagged_order(client, pid, f"[{p['id']}]")
-            outcome, detail = check_order(order, int(args["quantity"]))
+            outcome, detail, order = check_orders(
+                find_tagged_orders(client, pid, tag), int(args["quantity"])
+            )
             if outcome == "unknown":
                 detail = (
                     f"a restart interrupted this order and {detail}; it was NOT resent. "
-                    f"Check the restock orders for '[{p['id']}]' before ordering again"
+                    f"Check the restock orders for '{tag}' before ordering again"
                 )
-            return {**base, "outcome": outcome, "detail": detail, "readback": order}
-        product = client.get_product(pid)
+            return {**base, "outcome": outcome, "detail": detail, "readback": order, "steps": []}
+        steps = ["checked after restart"]
+        if field == "status":  # it may still be propagating: wait it out before deciding
+            product, _ = Executor(client, sleep=self.sleep, clock=self.clock).wait_for_status(
+                pid, args["status"], steps
+            )
+        else:
+            product = client.get_product(pid)
         have, want = product[field], args[field]
         if field == "price":
             have, want = round(float(have), 2), round(float(want), 2)
         if have == want:
-            detail = f"{field} already reads {product[field]} (applied before the restart)"
-            return {**base, "outcome": "succeeded", "detail": detail, "readback": product}
+            detail = f"{field} reads {product[field]}: applied before the restart"
+            return {
+                **base,
+                "outcome": "succeeded",
+                "detail": detail,
+                "readback": product,
+                "steps": steps,
+            }
+        applied = tagged_change(client, pid, field, tag)
+        if applied is not None:
+            detail = (
+                f"applied before the restart ({applied['id']}), but {field} has since changed to "
+                f"{product[field]}; not re-applied, so a later change is not overwritten"
+            )
+            return {
+                **base,
+                "outcome": "failed",
+                "detail": detail,
+                "readback": product,
+                "steps": steps,
+            }
         return None
 
     def finish(self, run_id: str) -> None:
         run = self.db.get_run(run_id)
         report = build_report(run, self.db.proposals(run_id), self.db.events(run_id))
-        Tracer(self.db, run_id).emit("run_finished", overall_status=report["overall_status"])
-        self.db.update_run(run_id, status="completed", stage="done", report=report)
+        with self.db.transaction():
+            Tracer(self.db, run_id).emit("run_finished", overall_status=report["overall_status"])
+            self.db.update_run(run_id, status="completed", stage="done", report=report)
         self._sandboxes.pop(run_id, None)
 
     def fail(self, run_id: str, exc: BaseException) -> None:
         error = f"{type(exc).__name__}: {exc}"
-        Tracer(self.db, run_id).emit("error", error=error)
         self.db.update_run(run_id, error=error)
         run = self.db.get_run(run_id)
         report = build_report(run, self.db.proposals(run_id), self.db.events(run_id))
-        self.db.update_run(run_id, status="failed", stage="done", report=report)
+        with self.db.transaction():
+            Tracer(self.db, run_id).emit("error", error=error)
+            self.db.update_run(run_id, status="failed", stage="done", report=report)
         self._sandboxes.pop(run_id, None)
 
     def recover(self) -> list[str]:
@@ -268,3 +322,21 @@ class Harness:
         for run_id in executing:
             self.submit(partial(self.execute, recovering=True), run_id)
         return investigating + executing
+
+
+def _last_text(messages: list[Message]) -> str:
+    return next((m.text for m in reversed(messages) if m.role == "assistant" and m.text), "")
+
+
+def _unknown(p: dict, detail: str) -> dict:
+    args = p["final_args"] or p["args"]
+    return {
+        "tool": p["tool"],
+        "args": args,
+        "outcome": "unknown",
+        "detail": detail,
+        "readback": None,
+        "attempts": 0,
+        "lost_responses": 0,
+        "steps": [],
+    }

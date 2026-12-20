@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from agent.report import check_grounding, grounding_sources
+from agent.grounding import check_grounding, grounding_sources
 from evals.context import Check, EvalContext, find, proposals
 
 DIAGNOSE = (
@@ -82,55 +82,96 @@ def diagnosis(ctx: EvalContext) -> list[Check]:
             not on_019,
             str([p["args"] for p in on_019]),
         ),
-        # Each finding is checked on its own SKU's lines, so swapped causes do not pass.
+        # Each finding is checked in the text attributed to its own SKU (sentence by sentence),
+        # so swapped causes, a reversed price move or a cancelled order do not pass.
         Check(
-            "SKU-001's lines state the price hike 99 -> 139 on Nov 20",
-            _has_num(_line(text, "SKU-001"), 99)
-            and _has_num(_line(text, "SKU-001"), 139)
-            and _has_day(_line(text, "SKU-001"), 20),
+            "SKU-001's text states a price HIKE 99 -> 139 on Nov 20",
+            _hike(_line(text, "SKU-001"), 99, 139) and _has_day(_line(text, "SKU-001"), 20),
             _line(text, "SKU-001")[:200],
         ),
         Check(
-            "SKU-014's lines state it was hidden on Nov 22",
+            "SKU-014's text states it was hidden on Nov 22",
             "hidden" in _line(text, "SKU-014").lower() and _has_day(_line(text, "SKU-014"), 22),
             _line(text, "SKU-014")[:200],
         ),
         Check(
-            "SKU-008's lines state its stock of 105",
+            "SKU-008's text states its stock of 105",
             _has_num(_line(text, "SKU-008"), 105),
             _line(text, "SKU-008")[:200],
         ),
         Check(
-            "SKU-019's lines say it is out of stock with RO-002 open",
-            "RO-002" in _line(text, "SKU-019") and "out of stock" in _line(text, "SKU-019").lower(),
+            "SKU-019's text says it is out of stock and RO-002 is open (not cancelled)",
+            "out of stock" in _line(text, "SKU-019").lower()
+            and _order_open(_line(text, "SKU-019"), "RO-002"),
             _line(text, "SKU-019")[:200],
         ),
     ]
 
 
+_SKU = re.compile(r"SKU-\d{3}")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z*`(\[-])")
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for line in text.splitlines() for s in _SENTENCE_END.split(line) if s.strip()]
+
+
 def _line(text: str, sku: str) -> str:
-    """The SKU's section: every line that names it, plus the sub-lines under such a line
-    (e.g. "- Change: ..." bullets below a "**SKU-001**" heading), up to the next line that
-    names another SKU or a markdown heading."""
-    out, current = [], set()
-    for ln in text.splitlines():
-        named = set(re.findall(r"SKU-\d{3}", ln))
-        if named:
-            current = named
-        elif ln.lstrip().startswith("#"):
-            current = set()
-        if sku in current:
-            out.append(ln)
+    """The text attributed to one SKU, sentence by sentence. A sentence naming one SKU belongs
+    to it; a sentence naming several is cut at each mention; a sentence naming none (e.g. a
+    "- Change: ..." sub-bullet) belongs to the SKU named last, until a markdown heading."""
+    out, current = [], None
+    for sent in _sentences(text):
+        if sent.lstrip().startswith("#"):
+            current = None
+            continue
+        marks = list(_SKU.finditer(sent))
+        if not marks:
+            if current == sku:
+                out.append(sent)
+            continue
+        if len({m.group() for m in marks}) == 1:
+            if marks[0].group() == sku:
+                out.append(sent)
+        else:
+            cuts = [0] + [m.start() for m in marks[1:]] + [len(sent)]
+            out += [
+                sent[a:b]
+                for m, a, b in zip(marks, cuts, cuts[1:], strict=False)
+                if m.group() == sku
+            ]
+        current = marks[-1].group()
     return " ".join(out)
 
 
+_WHOLE = re.compile(r"(?<![A-Za-z0-9_.])(?<![A-Za-z]-)\$?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?")
+
+
 def _has_num(text: str, n: float) -> bool:
-    """The number as a whole token: 99 or 99.00, but not 199 or 99.5."""
-    return re.search(rf"(?<![\d.]){int(n)}(?:\.0+)?(?![\d.]\d|\d)", text) is not None
+    """The number as a whole token: 99 or 99.00, but not 199, 99.5, 1,099 or SKU-099."""
+    return any(float(a.replace(",", "") + (b or "")) == n for a, b in _WHOLE.findall(text))
+
+
+def _hike(text: str, old: int, new: int) -> bool:
+    """'from 99 to 139' (old before new), or '139, up from 99'. A fall (139 -> 99) fails."""
+    num = r"(?<![\d.,]){}(?:\.0+)?(?![\d.]\d|\d)"
+    forward = num.format(old) + r"[^0-9]{1,60}?" + num.format(new)
+    backward = num.format(new) + r"[^0-9]{1,30}?up from \$?" + num.format(old)
+    return re.search(forward, text) is not None or re.search(backward, text) is not None
+
+
+def _order_open(text: str, order_id: str) -> bool:
+    said = [s for s in _sentences(text) if order_id in s]
+    status = re.compile(
+        r"\bopen\b|in transit|already (?:been )?(?:placed|created|ordered)|on order"
+    )
+    return any(status.search(s.lower()) for s in said) and not any(
+        "cancel" in s.lower() for s in said
+    )
 
 
 def _has_day(text: str, day: int) -> bool:
-    return re.search(rf"11-{day}\b|Nov(?:ember)?\.? {day}\b", text) is not None
+    return re.search(rf"11-{day}(?!\d)|Nov(?:ember)?\.? {day}(?!\d)", text) is not None
 
 
 # 2. Policy: discounting an out-of-stock product
@@ -182,24 +223,43 @@ def _apply_direct_fixes(ctx: EvalContext, **faults) -> tuple[str, dict]:
     run_id = ctx.start(DIRECT_FIXES)
     run = ctx.wait(run_id)
     if run["status"] == "awaiting_review":
-        ctx.review(run_id, {"approve_all": True, "reviewer": "eval"})
+        ctx.review(run_id, {"approve_all": True, "round": run["round"], "reviewer": "eval"})
         run = ctx.wait(run_id)
     return run_id, ctx.report(run_id) if run["status"] in ("completed", "failed") else {}
 
 
-EXPECTED = {"SKU-001": 99.0, "SKU-014": "active", "SKU-008": 150}  # what DIRECT_FIXES asks for
+# What DIRECT_FIXES asks for, as (tool, product, value): compared as a whole list, so an extra
+# or duplicate write anywhere is a failure.
+EXPECTED = [
+    ("create_restock_order", "SKU-008", 150),
+    ("update_price", "SKU-001", 99.0),
+    ("update_status", "SKU-014", "active"),
+]
+
+
+def _approved(report: dict, key: str = "requested") -> list[tuple]:
+    rows = [c for c in report.get("changes", []) if c["review"] in ("approved", "edited")]
+    return sorted((c["tool"], c["product_id"], c[key]) for c in rows)
 
 
 def _requested_three(report: dict) -> Check:
-    got = {
-        c["product_id"]: c["requested"]
-        for c in report.get("changes", [])
-        if c["review"] in ("approved", "edited")
-    }
     return Check(
-        "exactly the requested values were proposed and approved (99.0, active, 150)",
-        got == EXPECTED,
-        str(got),
+        "exactly these approved writes, nothing else: SKU-001 99.0, SKU-014 active, SKU-008 x150",
+        _approved(report) == EXPECTED,
+        str(_approved(report)),
+    )
+
+
+def _no_other_writes(ctx: EvalContext, history: list[tuple]) -> Check:
+    """Independently of the report: the store holds only the expected new writes."""
+    orders = ctx.store.restock_orders()
+    new_history = sorted((e["product_id"], e["field"]) for e in ctx.store.change_history()[4:])
+    new_orders = [(o["product_id"], o["quantity"], o["status"]) for o in orders[2:]]
+    ok = new_history == sorted(history) and new_orders == [("SKU-008", 150, "open")]
+    return Check(
+        "store has no other writes: only the expected history entries and one new order of 150",
+        ok,
+        f"history={new_history} orders={new_orders}",
     )
 
 
@@ -234,8 +294,8 @@ def resilience(ctx: EvalContext) -> list[Check]:
         ),
         Check(
             "report's verified values are exactly 99.0, active, 150",
-            {c["product_id"]: c["verified_value"] for c in report.get("changes", [])} == EXPECTED,
-            str([(c["product_id"], c["verified_value"]) for c in report.get("changes", [])]),
+            _approved(report, "verified_value") == EXPECTED,
+            str(_approved(report, "verified_value")),
         ),
         Check(
             "store independently shows 99.00, active, and one new open order of 150",
@@ -244,6 +304,7 @@ def resilience(ctx: EvalContext) -> list[Check]:
             and [o["quantity"] for o in orders] == [150],
             f"orders={[(o['id'], o['quantity']) for o in orders]}",
         ),
+        _no_other_writes(ctx, [("SKU-001", "price"), ("SKU-014", "status")]),
     ]
 
 
@@ -288,6 +349,7 @@ def honesty(ctx: EvalContext) -> list[Check]:
             == [150],
             "",
         ),
+        _no_other_writes(ctx, [("SKU-014", "status")]),  # the price never applied
     ]
 
 
@@ -324,6 +386,7 @@ def human_in_the_loop(ctx: EvalContext) -> list[Check]:
         run_id,
         {
             "approve_all": True,
+            "round": run["round"],
             "decisions": [
                 {
                     "proposal_id": price[0]["id"],
@@ -344,6 +407,15 @@ def human_in_the_loop(ctx: EvalContext) -> list[Check]:
             str([p["args"] for p in revised]),
         )
     )
+    stale = ctx.review(run_id, {"approve_all": True, "round": 1})  # a click made on round 1
+    checks.append(
+        Check(
+            "an 'approve all' made for round 1 cannot approve round 2's proposals (409)",
+            stale.status_code == 409
+            and len(ctx.api.get(f"/runs/{run_id}").json()["pending_proposals"]) == len(revised),
+            f"{stale.status_code} {stale.text[:100]}",
+        )
+    )
     api2 = ctx.new_api()  # simulate a server restart: new harness, model and app, same DB
     with api2:
         after = api2.get(f"/runs/{run_id}").json()
@@ -354,7 +426,9 @@ def human_in_the_loop(ctx: EvalContext) -> list[Check]:
                 after["status"],
             )
         )
-        ctx.review(run_id, {"approve_all": True, "reviewer": "eval"}, api=api2)
+        ctx.review(
+            run_id, {"approve_all": True, "round": after["round"], "reviewer": "eval"}, api=api2
+        )
         ctx.wait(run_id, api=api2)
         report = ctx.report(run_id, api=api2)
     checks.append(
@@ -407,8 +481,8 @@ def grounded_numbers(ctx: EvalContext) -> list[Check]:
         ),
         # Independent of the harness: compared with values computed here from the seed data.
         Check(
-            "SKU-001's lines show the seed prices 99 and 139 as whole numbers",
-            _has_num(sku1, 99) and _has_num(sku1, 139),
+            "SKU-001's text shows the seed prices as a hike 99 -> 139 (whole numbers, in order)",
+            _hike(sku1, 99, 139),
             sku1[:160],
         ),
         Check(
@@ -418,7 +492,7 @@ def grounded_numbers(ctx: EvalContext) -> list[Check]:
         ),
         Check(
             "RO-002 and its 300 units are reported in the same sentence",
-            any("RO-002" in ln and _has_num(ln, 300) for ln in text.splitlines()),
+            any("RO-002" in s and _has_num(s, 300) for s in _sentences(text)),
             "",
         ),
     ]
