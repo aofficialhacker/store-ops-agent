@@ -18,7 +18,7 @@ import httpx
 from agent.analysis import SqlSandbox
 from agent.executor import Executor
 from agent.models.base import Message, ModelClient
-from agent.report import build_report
+from agent.report import build_report, check_grounding, grounding_sources
 from agent.runs_db import RunsDB, now
 from agent.store_client import StoreClient
 from agent.tools import WRITE_FIELD, ToolContext, dispatch, tool_specs
@@ -30,9 +30,14 @@ The store data covers 2026-11-01 to 2026-11-30 (daily metrics per product).
 How to work:
 1. Investigate with the tools. Compute every figure with run_sql: never do arithmetic in
    your head and never state a number that is not in a tool or query result. If you want a
-   percentage, a ratio or an average, compute it in SQL.
-2. Check the change history for who changed what and when, and the restock orders before
-   proposing any restock.
+   percentage, a ratio, a difference or an average, compute it in SQL first. Write numbers as
+   the query returned them (rounding to fewer decimals is fine); no "~" estimates.
+2. Look at both sides of revenue:
+   - Demand and catalog: compare each product before and after any change in the change
+     history (who changed what, when), and check hidden products.
+   - Inventory: for every product compute days of stock left = stock / average daily orders,
+     find products that are out of stock (stock 0) or will run out within a week, and read
+     the restock orders before proposing any restock (do not re-order what is already open).
 3. Propose fixes ONLY with update_price, update_status and create_restock_order. They do not
    run: they are queued for a human to approve. Give a one-sentence reason and the evidence.
    Propose only changes the data supports; "no change needed" is a valid answer.
@@ -44,6 +49,15 @@ How to work:
    ## Proposed changes  (proposal id, change, why)
    ## Not changed  (issues you looked at and deliberately left alone, and why)
 """
+
+
+GROUNDING_REPAIRS = 2
+GROUNDING_REPAIR = (
+    "Grounding check (automatic): these numbers in your summary do not appear in any tool or "
+    "query result: {}. Compute each one with run_sql (or take it from a tool result), or remove "
+    "it. Then reply with the corrected final summary in the same format. Do not propose the same "
+    "changes again; they are already queued."
+)
 
 
 class Harness:
@@ -90,7 +104,7 @@ class Harness:
             messages = [Message.from_dict(m) for m in run["messages"]]
             if not messages:
                 messages = [Message("user", text=run["request"])]
-            text = self._agent_turns(ctx, messages)
+            text = self._grounded_summary(ctx, messages)
             self.db.update_run(run_id, messages=[m.to_dict() for m in messages], diagnosis=text)
             if self.db.proposals(run_id, "pending"):
                 self.db.update_run(run_id, status="awaiting_review", stage="awaiting_review")
@@ -100,6 +114,24 @@ class Harness:
                 self.execute(run_id)
         except Exception as exc:  # noqa: BLE001 - a background run must record any failure
             self.fail(run_id, exc)
+
+    def _grounded_summary(self, ctx: ToolContext, messages: list[Message]) -> str:
+        """Run the agent; if its summary has numbers no tool returned, send them back (max 2x)."""
+        text = self._agent_turns(ctx, messages)
+        for attempt in range(GROUNDING_REPAIRS + 1):
+            run = self.db.get_run(ctx.run_id)
+            sources = grounding_sources(
+                run, self.db.proposals(ctx.run_id), self.db.events(ctx.run_id)
+            )
+            check = check_grounding(text, sources)
+            ctx.tracer.emit("grounding_check", attempt=attempt, **check)
+            if not check["ungrounded"] or attempt == GROUNDING_REPAIRS:
+                return text
+            messages.append(
+                Message("user", text=GROUNDING_REPAIR.format(", ".join(check["ungrounded"])))
+            )
+            text = self._agent_turns(ctx, messages)
+        return text
 
     def _agent_turns(self, ctx: ToolContext, messages: list[Message]) -> str:
         specs = tool_specs()

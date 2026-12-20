@@ -163,16 +163,30 @@ def dispatch(ctx: ToolContext, call: ToolCall) -> dict[str, Any]:
         args = tool.input_model.model_validate(call.args)
     except ValidationError as exc:
         return {"error": f"invalid input: {exc.errors(include_url=False)}"}
-    if tool.kind == "write":
-        return _propose(ctx, tool, args)
-    ctx.tracer.emit("policy_decision", tool=tool.name, args=call.args, verdict="allow")
     with ctx.tracer.timed() as t:
-        try:
-            output: Any = {"result": tool.handler(ctx, args)}  # type: ignore[misc]
-        except (StoreError, SqlError) as exc:
-            output = {"error": str(exc)}
+        if tool.kind == "write":
+            output = _propose(ctx, tool, args)
+        else:
+            ctx.tracer.emit("policy_decision", tool=tool.name, args=call.args, verdict="allow")
+            try:
+                output = {"result": tool.handler(ctx, args)}  # type: ignore[misc]
+            except (StoreError, SqlError) as exc:
+                output = {"error": str(exc)}
     ctx.tracer.emit("tool_call", tool=tool.name, args=call.args, output=output, **t)
     return output
+
+
+def _facts(tool: str, change: dict[str, Any], p: ProductFacts | None) -> dict[str, Any]:
+    """Numbers about a proposed change computed in code, so the model can quote them exactly."""
+    if p is None:
+        return {}
+    if tool == "update_price":
+        pct = round((change["price"] - p.price) / p.price * 100, 1)
+        return {"current_price": p.price, "unit_cost": p.unit_cost, "change_pct": pct}
+    if tool == "create_restock_order":
+        total = round(change["quantity"] * p.unit_cost, 2)
+        return {"unit_cost": p.unit_cost, "order_total": total, "current_stock": p.stock}
+    return {"current_status": p.status}
 
 
 def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
@@ -199,10 +213,12 @@ def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
         reasons=list(decision.reasons),
         warnings=list(decision.warnings),
     )
+    facts = _facts(tool.name, change, product)
     if decision.verdict == "block":
         return {
             "blocked": True,
             "reasons": list(decision.reasons),
+            "facts": facts,
             "note": "Not queued. Revise the change or drop it.",
         }
     clash = _clashing(ctx, tool.name, args.product_id)
@@ -218,6 +234,7 @@ def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
         reason=args.reason,
         evidence=args.evidence,
         warnings=list(decision.warnings),
+        facts=facts,
     )
     ctx.tracer.emit(
         "proposal_created",
@@ -231,6 +248,7 @@ def _propose(ctx: ToolContext, tool: Tool, args: Any) -> dict[str, Any]:
     return {
         "queued_for_approval": True,
         "proposal_id": pid,
+        "facts": facts,
         "warnings": list(decision.warnings),
         "superseded": clash["id"] if clash else None,
     }

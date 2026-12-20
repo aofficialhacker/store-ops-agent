@@ -189,7 +189,7 @@ def test_rejection_needs_a_comment_and_review_needs_a_paused_run():
 
 def test_paused_run_survives_a_restart(tmp_path):
     db_file = tmp_path / "runs.db"
-    turns = [[W("update_status", "SKU-014", status="active")], FINAL]
+    turns = [[W("update_status", "SKU-014", status="active")], "## Findings\nSKU-014 is hidden."]
     api, store, t = make(turns, db_path=db_file)
     with api:
         run_id = start(api)
@@ -204,10 +204,38 @@ def test_paused_run_survives_a_restart(tmp_path):
         assert api2.get(f"/runs/{run_id}/report").json()["overall_status"] == "success"
 
 
-def test_unknown_numbers_in_the_diagnosis_are_flagged():
-    turns = [[SQL], "## Findings\nSKU-001 lost 37.5% of revenue, about $12,345."]
+BAD = "## Findings\nSKU-001 lost 37.5% of revenue, about $12,345."
+GOOD = "## Findings\nSKU-001 sells at 139.0 against a unit cost of 42.0."  # both in the SQL result
+
+
+def test_ungrounded_numbers_are_sent_back_and_the_corrected_summary_is_kept():
+    turns = [[SQL], BAD, GOOD]
+    api, _, _ = make(turns)
+    with api:
+        run_id = start(api)
+        report = api.get(f"/runs/{run_id}/report").json()
+        assert report["grounding"]["ungrounded"] == []
+        assert report["diagnosis"] == GOOD
+        checks = [
+            e["payload"]
+            for e in api.get(f"/runs/{run_id}/events").json()
+            if e["type"] == "grounding_check"
+        ]
+        assert [c["ungrounded"] for c in checks] == [["$12,345", "37.5%"], []]
+
+
+def test_numbers_still_ungrounded_after_two_repairs_stay_flagged_in_the_report():
+    turns = [[SQL], BAD, BAD, BAD]
     with make(turns)[0] as api:
         run_id = start(api)
         report = api.get(f"/runs/{run_id}/report").json()
         assert report["overall_status"] == "no_changes"
         assert set(report["grounding"]["ungrounded"]) == {"37.5%", "$12,345"}
+
+
+def test_write_proposals_carry_code_computed_facts():
+    turns = [[W("create_restock_order", "SKU-008", quantity=175)], "## Findings\nSee P-."]
+    with make(turns)[0] as api:
+        run_id = start(api)
+        p = api.get(f"/runs/{run_id}").json()["pending_proposals"][0]
+        assert p["facts"] == {"unit_cost": 28.0, "order_total": 4900.0, "current_stock": 105}

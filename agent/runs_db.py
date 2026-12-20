@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS proposals (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, round INTEGER NOT NULL, tool TEXT NOT NULL,
   args TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL,
-  warnings TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending',
+  warnings TEXT NOT NULL DEFAULT '[]', facts TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
   final_args TEXT, comment TEXT, started_at TEXT, result TEXT, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -32,7 +33,16 @@ CREATE TABLE IF NOT EXISTS events (
   payload TEXT NOT NULL, PRIMARY KEY (run_id, seq)
 );
 """
-_JSON_COLUMNS = ("messages", "report", "args", "warnings", "final_args", "result", "payload")
+_JSON_COLUMNS = (
+    "messages",
+    "report",
+    "args",
+    "warnings",
+    "facts",
+    "final_args",
+    "result",
+    "payload",
+)
 
 
 def now() -> str:
@@ -91,7 +101,7 @@ class RunsDB:
         pid = f"P-{uuid.uuid4().hex[:6]}"
         self._exec(
             "INSERT INTO proposals (id, run_id, round, tool, args, reason, evidence, warnings, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "facts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 pid,
                 run_id,
@@ -101,6 +111,7 @@ class RunsDB:
                 extra.get("reason", ""),
                 extra.get("evidence", ""),
                 _encode(extra.get("warnings", [])),
+                _encode(extra.get("facts", {})),
                 now(),
             ),
         )
