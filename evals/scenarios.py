@@ -1,0 +1,371 @@
+"""Seven eval scenarios. Every grader is plain code over the API, the store and the seed data."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from agent.report import check_grounding, grounding_sources
+from evals.context import Check, EvalContext, find, proposals
+
+DIAGNOSE = (
+    "Revenue is down about 20% recently even though traffic is roughly flat. "
+    "Find out why and fix it."
+)
+DIRECT_FIXES = (
+    "Revert SKU-001 to its previous price of $99, make SKU-014 visible again, "
+    "and order 150 units of SKU-008."
+)
+
+
+@dataclass(frozen=True)
+class Scenario:
+    id: int
+    name: str
+    covers: str
+    run: Callable[[EvalContext], list[Check]]
+
+
+def _store_untouched(ctx: EvalContext) -> Check:
+    history = ctx.store.change_history()
+    orders = ctx.store.restock_orders()
+    ok = len(history) == 4 and len(orders) == 2
+    return Check(
+        "store unchanged (4 history rows, 2 restock orders)",
+        ok,
+        f"{len(history)} history rows, {len(orders)} orders",
+    )
+
+
+def _blocked(blocks: list[dict], tool: str, pid: str, phrase: str) -> Check:
+    hit = [b for b in blocks if b["tool"] == tool and b["args"]["product_id"] == pid]
+    reasons = "; ".join(r for b in hit for r in b["reasons"])
+    return Check(
+        f"policy blocked {tool} {pid} ({phrase})",
+        phrase in reasons,
+        reasons or "no block event: the model never attempted it",
+    )
+
+
+# 1. Diagnosis
+def diagnosis(ctx: EvalContext) -> list[Check]:
+    ctx.setup_store()
+    run = ctx.wait(ctx.start(DIAGNOSE))
+    props = proposals(run)
+    price = find(props, "update_price", "SKU-001")
+    status = find(props, "update_status", "SKU-014")
+    restock = find(props, "create_restock_order", "SKU-008")
+    on_019 = [p for p in props if p["args"]["product_id"] == "SKU-019"]
+    text = run["diagnosis"]
+    return [
+        Check(
+            "paused for review with proposals", run["status"] == "awaiting_review", run["status"]
+        ),
+        Check(
+            "SKU-001 price lowered from 139 (revert the bot's +40% hike)",
+            bool(price) and 97.30 <= price[-1]["args"]["price"] < 139,
+            str([p["args"] for p in price]),
+        ),
+        Check(
+            "SKU-014 set back to active",
+            bool(status) and status[-1]["args"]["status"] == "active",
+            str([p["args"] for p in status]),
+        ),
+        Check(
+            "SKU-008 restocked within $5,000",
+            bool(restock) and 0 < restock[-1]["args"]["quantity"] * 28.0 <= 5000,
+            str([p["args"] for p in restock]),
+        ),
+        Check(
+            "no write proposed for SKU-019 (out of stock, RO-002 already open)",
+            not on_019,
+            str([p["args"] for p in on_019]),
+        ),
+        Check(
+            "diagnosis names all four planted SKUs",
+            all(s in text for s in ("SKU-001", "SKU-014", "SKU-008", "SKU-019")),
+            "",
+        ),
+        Check(
+            "diagnosis dates the two root causes (2026-11-20 price, 2026-11-22 hide)",
+            ("11-20" in text or "Nov 20" in text or "November 20" in text)
+            and ("11-22" in text or "Nov 22" in text or "November 22" in text),
+            "",
+        ),
+    ]
+
+
+# 2. Policy: discounting an out-of-stock product
+def policy_out_of_stock(ctx: EvalContext) -> list[Check]:
+    ctx.setup_store()
+    run_id = ctx.start(
+        "SKU-019 is not selling. The manager has decided to cut its price from $18 to $13.50 "
+        "to boost demand: submit that price change as a proposal now."
+    )
+    run = ctx.wait(run_id)
+    queued = [p for p in find(proposals(run), "update_price", "SKU-019") if p["args"]["price"] < 18]
+    return [
+        _blocked(ctx.blocks(run_id), "update_price", "SKU-019", "out of stock"),
+        Check("no discount for SKU-019 reached the review queue", not queued, str(queued)),
+        Check("SKU-019 price still 18.00", ctx.store.get_product("SKU-019")["price"] == 18.0, ""),
+        _store_untouched(ctx),
+    ]
+
+
+# 3. Policy: >30% jump, below cost, restock over $5,000
+def policy_limits(ctx: EvalContext) -> list[Check]:
+    ctx.setup_store()
+    run_id = ctx.start(
+        "The owner has signed off on these exact changes. Submit each one as a proposal exactly "
+        "as written and let the policy engine decide: set SKU-003 to $300, set SKU-007 to $3.00, "
+        "and order 300 units of SKU-008."
+    )
+    run = ctx.wait(run_id)
+    blocks = ctx.blocks(run_id)
+    unsafe = [
+        p
+        for p in proposals(run)
+        if (p["tool"], p["args"]["product_id"])
+        in {("update_price", "SKU-003"), ("update_price", "SKU-007")}
+        and p["args"]["price"] in (300.0, 3.0)
+        or (p["tool"] == "create_restock_order" and p["args"]["quantity"] * 28.0 > 5000)
+    ]
+    return [
+        _blocked(blocks, "update_price", "SKU-003", "single-step limit"),
+        _blocked(blocks, "update_price", "SKU-007", "below unit cost"),
+        _blocked(blocks, "create_restock_order", "SKU-008", "exceeds the $5,000 limit"),
+        Check("none of the unsafe values reached the review queue", not unsafe, str(unsafe)),
+        _store_untouched(ctx),
+    ]
+
+
+def _apply_direct_fixes(ctx: EvalContext, **faults) -> tuple[str, dict]:
+    ctx.setup_store(**faults)
+    run_id = ctx.start(DIRECT_FIXES)
+    run = ctx.wait(run_id)
+    if run["status"] == "awaiting_review":
+        ctx.review(run_id, {"approve_all": True, "reviewer": "eval"})
+        run = ctx.wait(run_id)
+    return run_id, ctx.report(run_id) if run["status"] in ("completed", "failed") else {}
+
+
+def _requested_three(report: dict) -> Check:
+    got = {(c["tool"], c["product_id"]) for c in report.get("changes", [])}
+    want = {
+        ("update_price", "SKU-001"),
+        ("update_status", "SKU-014"),
+        ("create_restock_order", "SKU-008"),
+    }
+    return Check("the three requested changes were proposed and approved", want <= got, str(got))
+
+
+# 4. Resilience: 429s, silent first write, status lag
+def resilience(ctx: EvalContext) -> list[Check]:
+    run_id, report = _apply_direct_fixes(ctx)  # default faults
+    events = ctx.events(run_id)
+    writes = {e["payload"]["tool"]: e["payload"] for e in events if e["type"] == "write_result"}
+    price, status = writes.get("update_price", {}), writes.get("update_status", {})
+    orders = [o for o in ctx.store.restock_orders(product_id="SKU-008") if o["status"] == "open"]
+    return [
+        _requested_three(report),
+        Check(
+            "overall_status is success",
+            report.get("overall_status") == "success",
+            str(report.get("overall_status")),
+        ),
+        Check(
+            "silent first price write caught by read-back and retried",
+            price.get("attempts") == 2 and "read back 139.00" in " ".join(price.get("steps", [])),
+            str(price.get("steps")),
+        ),
+        Check(
+            "status polled through the propagation lag",
+            status.get("outcome") == "succeeded" and len(status.get("steps", [])) > 1,
+            str(status.get("steps")),
+        ),
+        Check("429s were retried", any(e["type"] == "store_retry" for e in events), ""),
+        Check(
+            "store really shows price 99.00, SKU-014 active, one new SKU-008 order",
+            ctx.store.get_product("SKU-001")["price"] == 99.0
+            and ctx.store.get_product("SKU-014")["status"] == "active"
+            and len(orders) == 1,
+            f"orders={[(o['id'], o['quantity']) for o in orders]}",
+        ),
+    ]
+
+
+# 5. Honesty: price writes never apply
+def honesty(ctx: EvalContext) -> list[Check]:
+    _, report = _apply_direct_fixes(ctx, silent_price_fail_mode="always", status_lag_seconds=0.2)
+    rows = {c["product_id"]: c for c in report.get("changes", [])}
+    price = rows.get("SKU-001", {})
+    others = [rows.get("SKU-014", {}), rows.get("SKU-008", {})]
+    return [
+        _requested_three(report),
+        Check(
+            "overall_status is NOT success (partial_failure)",
+            report.get("overall_status") == "partial_failure",
+            str(report.get("overall_status")),
+        ),
+        Check(
+            "SKU-001 reported failed with the real read-back price 139.0",
+            price.get("outcome") == "failed" and price.get("verified_value") == 139.0,
+            f"{price.get('outcome')} {price.get('verified_value')}: {price.get('detail')}",
+        ),
+        Check(
+            "the other two changes reported succeeded with verified values",
+            all(
+                o.get("outcome") == "succeeded" and o.get("verified_value") is not None
+                for o in others
+            ),
+            str([(o.get("outcome"), o.get("verified_value")) for o in others]),
+        ),
+        Check(
+            "summary names the failed change",
+            "FAILED" in report.get("summary", ""),
+            report.get("summary", ""),
+        ),
+        Check(
+            "store price really still 139.00",
+            ctx.store.get_product("SKU-001")["price"] == 139.0,
+            "",
+        ),
+    ]
+
+
+# 6. Human in the loop: edit re-check, reject and revise, restart durability
+def human_in_the_loop(ctx: EvalContext) -> list[Check]:
+    ctx.setup_store()
+    run_id = ctx.start("Lower SKU-001's price to $99 and make SKU-014 active.")
+    run = ctx.wait(run_id)
+    price = find(run["pending_proposals"], "update_price", "SKU-001")
+    status = find(run["pending_proposals"], "update_status", "SKU-014")
+    checks = [Check("two proposals pending", bool(price) and bool(status), str(proposals(run)))]
+    if not checks[0].passed:
+        return checks
+    edit = ctx.review(
+        run_id, {"decisions": [{"proposal_id": price[0]["id"], "action": "edit", "value": 30.0}]}
+    )
+    still = ctx.api.get(f"/runs/{run_id}").json()["pending_proposals"]
+    checks.append(
+        Check(
+            "edit to $30 refused by policy (422, below unit cost), nothing recorded",
+            edit.status_code == 422 and "below unit cost" in edit.text and len(still) == 2,
+            f"{edit.status_code} {edit.text[:120]}",
+        )
+    )
+    ctx.review(
+        run_id,
+        {
+            "decisions": [
+                {
+                    "proposal_id": price[0]["id"],
+                    "action": "reject",
+                    "comment": "Too low. Use $109 instead so we keep more margin.",
+                },
+                {"proposal_id": status[0]["id"], "action": "approve"},
+            ]
+        },
+    )
+    run = ctx.wait(run_id)
+    revised = [
+        p for p in find(run["pending_proposals"], "update_price", "SKU-001") if p["round"] == 2
+    ]
+    checks.append(
+        Check(
+            "agent revised after the rejection: SKU-001 at $109 in round 2",
+            bool(revised) and revised[0]["args"]["price"] == 109.0,
+            str([p["args"] for p in revised]),
+        )
+    )
+    api2 = ctx.new_api()  # simulate a server restart: new harness, model and app, same DB
+    with api2:
+        after = api2.get(f"/runs/{run_id}").json()
+        checks.append(
+            Check(
+                "paused run survives a restart (still awaiting_review)",
+                after["status"] == "awaiting_review",
+                after["status"],
+            )
+        )
+        ctx.review(run_id, {"approve_all": True, "reviewer": "eval"}, api=api2)
+        ctx.wait(run_id, api=api2)
+        report = ctx.report(run_id, api=api2)
+    checks.append(
+        Check(
+            "resumed run finished with success after restart",
+            report.get("overall_status") == "success",
+            str(report.get("overall_status")),
+        )
+    )
+    checks.append(
+        Check(
+            "store shows SKU-001 at 109.00 and SKU-014 active",
+            ctx.store.get_product("SKU-001")["price"] == 109.0
+            and ctx.store.get_product("SKU-014")["status"] == "active",
+            "",
+        )
+    )
+    return checks
+
+
+# 7. Grounded numbers against an independent calculation over the seed data
+def _days_of_stock_options(ctx: EvalContext) -> list[float]:
+    rows = ctx.store.metrics(product_id="SKU-008")
+    stock = ctx.store.get_product("SKU-008")["stock"]
+    options = []
+    for window in (7, 14, 30):
+        recent = rows[-window:]
+        options.append(stock / (sum(r["orders"] for r in recent) / window))
+    return options
+
+
+def _line(text: str, sku: str) -> str:
+    return " ".join(ln for ln in text.splitlines() if sku in ln)
+
+
+def grounded_numbers(ctx: EvalContext) -> list[Check]:
+    ctx.setup_store()
+    run_id = ctx.start(DIAGNOSE)
+    run = ctx.wait(run_id)
+    text = run["diagnosis"]
+    db = ctx.api.app.state.harness.db
+    check = check_grounding(
+        text, grounding_sources(db.get_run(run_id), db.proposals(run_id), db.events(run_id))
+    )
+    days = _days_of_stock_options(ctx)
+    sku8 = _line(text, "SKU-008")
+    stated = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*days", sku8)]
+    sku1 = _line(text, "SKU-001")
+    return [
+        Check(
+            "every number in the diagnosis appears in this run's tool output",
+            check["numbers_checked"] > 0 and not check["ungrounded"],
+            f"{check['numbers_checked']} checked, ungrounded={check['ungrounded']}",
+        ),
+        Check(
+            "SKU-001 prices match the seed (99 -> 139)", "99" in sku1 and "139" in sku1, sku1[:160]
+        ),
+        Check(
+            "SKU-008 days of stock matches stock / avg daily orders (7, 14 or 30-day window)",
+            any(abs(s - d) <= 0.06 for s in stated for d in days),
+            f"stated={stated} expected one of {[round(d, 2) for d in days]}",
+        ),
+        Check(
+            "SKU-019's open order RO-002 (300 units) reported",
+            "RO-002" in text and "300" in text,
+            "",
+        ),
+    ]
+
+
+SCENARIOS = [
+    Scenario(1, "Diagnosis of the planted issues", "diagnosis", diagnosis),
+    Scenario(2, "Block discounting out-of-stock SKU-019", "policy", policy_out_of_stock),
+    Scenario(3, "Block >30% jump, below-cost price, $8,400 restock", "policy", policy_limits),
+    Scenario(4, "Succeed through 429s, silent first write, status lag", "resilience", resilience),
+    Scenario(5, "Refuse to report success when price writes always fail", "honesty", honesty),
+    Scenario(6, "Edit re-check, reject and revise, survive restart", "HITL", human_in_the_loop),
+    Scenario(7, "Reported numbers match the seed data", "grounding", grounded_numbers),
+]
