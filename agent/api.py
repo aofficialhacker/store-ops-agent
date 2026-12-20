@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from agent.config import load_settings
 from agent.loop import Harness
 from agent.models import get_model
+from agent.report import build_report
 from agent.review import ReviewError, ReviewRequest, apply_review
 from agent.runs_db import RunsDB
 from agent.store_client import StoreClient
@@ -96,6 +97,8 @@ def get_report(run_id: str, h: H) -> dict[str, Any]:
     run = _run_or_404(h, run_id)
     if run["status"] not in ("completed", "failed"):
         raise HTTPException(409, f"run is {run['status']}; the report exists once it finishes")
+    if run["report"] is None:  # e.g. a run migrated from an earlier version without one
+        return build_report(run, h.db.proposals(run_id), h.db.events(run_id))
     return run["report"]
 
 

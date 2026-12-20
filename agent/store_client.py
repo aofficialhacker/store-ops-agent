@@ -71,47 +71,44 @@ class StoreClient:
     ) -> Any:
         last = "no attempt made"
         for attempt in range(1, self._max_attempts + 1):
-            final = attempt == self._max_attempts
+            retry_after = None
             try:
                 resp = self._http.request(method, path, **kwargs)
-            except httpx.TransportError as exc:
+                if resp.status_code == 429 or (resp.status_code >= 500 and method == "GET"):
+                    last, retry_after = f"HTTP {resp.status_code}", resp.headers.get("Retry-After")
+                else:
+                    return _body(resp)  # raises StoreError on 4xx/5xx or an unreadable body
+            except (httpx.TransportError, httpx.DecodingError) as exc:
                 last = f"{type(exc).__name__}: {exc}"
-                if method != "GET" or final:
+                if method != "GET":
                     raise StoreError(0, f"{last} (write outcome unknown)") from exc
-                self._retry(method, path, attempt, self._backoff(attempt, None), last)
-                continue
-            if resp.status_code == 429 or (resp.status_code >= 500 and method == "GET"):
-                last = f"HTTP {resp.status_code}"
-                if final:
-                    break
-                self._retry(
-                    method,
-                    path,
-                    attempt,
-                    self._backoff(attempt, resp.headers.get("Retry-After")),
-                    last,
-                )
-                if before_retry is not None:
-                    before_retry()  # may raise to abort the resend
-                continue
-            return _body(resp)
+            except StoreError as exc:
+                if method != "GET" or exc.status != 0:  # only an unreadable read is retried
+                    raise
+                last = str(exc)
+            if attempt == self._max_attempts:
+                break
+            self._retry(method, path, attempt, self._backoff(attempt, retry_after), last)
+            if before_retry is not None and method != "GET":
+                before_retry()  # may raise to abort the resend of a write
         raise StoreError(429 if last == "HTTP 429" else 0, f"gave up after {attempt} tries: {last}")
 
-    # Reads
+    # Reads (each checks the shape it relies on: an odd answer is an error, not a crash later)
     def list_products(self, **params: Any) -> list[dict]:
-        return self.request("GET", "/products", params=_clean(params))
+        return _shape(self.request("GET", "/products", params=_clean(params)), list)
 
     def get_product(self, product_id: str) -> dict:
-        return self.request("GET", f"/products/{product_id}")
+        data = self.request("GET", f"/products/{product_id}")
+        return _shape(data, dict, "id", "price", "unit_cost", "stock", "status")
 
     def metrics(self, **params: Any) -> list[dict]:
-        return self.request("GET", "/metrics", params=_clean(params))
+        return _shape(self.request("GET", "/metrics", params=_clean(params)), list)
 
     def change_history(self, **params: Any) -> list[dict]:
-        return self.request("GET", "/change-history", params=_clean(params))
+        return _shape(self.request("GET", "/change-history", params=_clean(params)), list)
 
     def restock_orders(self, **params: Any) -> list[dict]:
-        return self.request("GET", "/restock-orders", params=_clean(params))
+        return _shape(self.request("GET", "/restock-orders", params=_clean(params)), list)
 
     # Writes (before_retry: see the module docstring)
     def set_price(
@@ -132,7 +129,8 @@ class StoreClient:
         self, product_id: str, quantity: int, reason: str, before_retry: Retry = None
     ) -> dict:
         body = {"product_id": product_id, "quantity": quantity, "reason": reason}
-        return self.request("POST", "/restock-orders", before_retry=before_retry, json=body)
+        data = self.request("POST", "/restock-orders", before_retry=before_retry, json=body)
+        return _shape(data, dict, "id")  # no id: the outcome is unknown, the caller looks it up
 
     # Admin (evals only)
     def admin_reset(self) -> dict:
@@ -155,9 +153,15 @@ def _clean(params: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in params.items() if v is not None}
 
 
+def _shape(data: Any, kind: type, *keys: str) -> Any:
+    if not isinstance(data, kind) or (keys and not all(k in data for k in keys)):
+        raise StoreError(0, f"unexpected response shape (wanted {kind.__name__} with {keys})")
+    return data
+
+
 def _detail(resp: httpx.Response) -> str:
     try:
-        detail = resp.json().get("detail", resp.text)
+        data = resp.json()
     except ValueError:
-        detail = resp.text
-    return str(detail)
+        return resp.text
+    return str(data.get("detail", data)) if isinstance(data, dict) else str(data)

@@ -172,10 +172,15 @@ def main() -> int:
     print(f"run database (traces of every scenario): {db_path}")
     model = load_settings().gemini_model
     md = to_markdown(results, model)
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / "latest.md").write_text(md, encoding="utf-8")
-    (RESULTS / "latest.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    # Each run writes its own pair of files (named like its database), so two runs at once
+    # never mix; latest.* are copies of the newest run's pair.
+    runs_dir = RESULTS / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for suffix, content in ((".md", md), (".json", json.dumps(results, indent=2))):
+        (runs_dir / f"{db_path.stem}{suffix}").write_text(content, encoding="utf-8")
+        (RESULTS / f"latest{suffix}").write_text(content, encoding="utf-8")
     print("\n" + md)
+    print(f"results: {runs_dir / db_path.stem}.md / .json")
     return 0 if all(r["passed"] for r in results) else 1
 
 

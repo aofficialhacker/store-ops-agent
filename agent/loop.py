@@ -24,7 +24,7 @@ from agent.grounding import check_grounding, grounding_sources, mark_unverified
 from agent.models.base import Message, ModelClient
 from agent.report import build_report
 from agent.runs_db import RunsDB
-from agent.store_client import StoreClient, StoreError
+from agent.store_client import StoreClient
 from agent.tools import WRITE_FIELD, ToolContext, dispatch, tool_specs
 from agent.trace import Tracer
 
@@ -107,6 +107,7 @@ class Harness:
     # Phase 1: investigate (and propose)
     def investigate(self, run_id: str) -> None:
         tracer = Tracer(self.db, run_id)
+        deadline = self.clock() + self.max_seconds  # the whole phase, snapshot included
         try:
             run = self.db.get_run(run_id)
             client = self._client(tracer)
@@ -118,7 +119,6 @@ class Harness:
             messages = [Message.from_dict(m) for m in run["messages"]]
             if not messages:
                 messages = [Message("user", text=run["request"])]
-            deadline = self.clock() + self.max_seconds
             text, grounding = self._grounded_summary(ctx, messages, deadline)
             self.db.update_run(
                 run_id,
@@ -134,7 +134,7 @@ class Harness:
                 else:
                     self.db.update_run(run_id, status="executing", stage="executing")
             if not pending:
-                self.execute(run_id)
+                self.submit(self.execute, run_id)  # writes always run on the execution workers
         except Exception as exc:  # noqa: BLE001 - a background run must record any failure
             self.fail(run_id, exc)
 
@@ -212,8 +212,8 @@ class Harness:
                     continue
                 try:
                     result = self._run_write(p, client, executor, recovering)
-                except StoreError as exc:  # could not even check this one: say so, keep going
-                    result = _unknown(p, f"could not check this write after a restart ({exc})")
+                except Exception as exc:  # noqa: BLE001 - one bad write must not stop the others
+                    result = self._error_result(p, exc)
                 if result is None:
                     continue  # claimed by another worker, which records its own result
                 with self.db.transaction():  # the result and its trace event, together
@@ -236,19 +236,32 @@ class Harness:
             found = self._reconcile_after_restart(client, p, args)
             if found is not None:
                 return found
-        elif not self.db.claim_write(p["id"]):
-            return None
+        else:
+            baseline = None
+            if p["tool"] != "create_restock_order":  # remember the value before we touch it
+                field = WRITE_FIELD[p["tool"]]
+                baseline = {"value": client.get_product(args["product_id"])[field]}
+            if not self.db.claim_write(p["id"], baseline):
+                return None
         tagged = {**args, "reason": f"[{p['id']}] {p['reason']}"}
         return asdict(executor.execute(p["tool"], tagged))
+
+    def _error_result(self, p: dict, exc: Exception) -> dict:
+        fresh = next(q for q in self.db.proposals(p["run_id"]) if q["id"] == p["id"])
+        if fresh["started_at"]:  # claimed, so the write may have gone out
+            return _result(p, "unknown", f"could not finish or check this write ({exc})")
+        return _result(
+            p, "failed", f"could not read the product before writing ({exc}); nothing was sent"
+        )
 
     def _reconcile_after_restart(self, client: StoreClient, p: dict, args: dict) -> dict | None:
         """A write was started before a crash. Find out what happened from the store itself.
 
-        Never re-orders stock, and never re-applies a value the store's audit log shows we
-        already applied (someone may have changed it since). Returns a result, or None when a
-        price/status write never landed (then it is sent again, through the normal checks)."""
+        Never re-orders stock, never resends a status change (it may still be propagating),
+        and never re-applies a price over a change made since: a price is resent only when the
+        store still shows exactly the value seen just before the write. Returns a result, or
+        None when that resend is safe (it then goes through the normal checks)."""
         pid, field, tag = args["product_id"], WRITE_FIELD[p["tool"]], f"[{p['id']}]"
-        base = {"tool": p["tool"], "args": args, "attempts": 0, "lost_responses": 0}
         if p["tool"] == "create_restock_order":
             outcome, detail, order = check_orders(
                 find_tagged_orders(client, pid, tag), int(args["quantity"])
@@ -258,39 +271,34 @@ class Harness:
                     f"a restart interrupted this order and {detail}; it was NOT resent. "
                     f"Check the restock orders for '{tag}' before ordering again"
                 )
-            return {**base, "outcome": outcome, "detail": detail, "readback": order, "steps": []}
-        steps = ["checked after restart"]
-        if field == "status":  # it may still be propagating: wait it out before deciding
-            product, _ = Executor(client, sleep=self.sleep, clock=self.clock).wait_for_status(
-                pid, args["status"], steps
-            )
-        else:
-            product = client.get_product(pid)
+            return _result(p, outcome, detail, order)
+        product = client.get_product(pid)
+        applied = tagged_change(client, pid, field, tag)
         have, want = product[field], args[field]
         if field == "price":
             have, want = round(float(have), 2), round(float(want), 2)
         if have == want:
-            detail = f"{field} reads {product[field]}: applied before the restart"
-            return {
-                **base,
-                "outcome": "succeeded",
-                "detail": detail,
-                "readback": product,
-                "steps": steps,
-            }
-        applied = tagged_change(client, pid, field, tag)
+            who = f"this write ({applied['id']})" if applied else "the store (author unconfirmed)"
+            return _result(p, "succeeded", f"{field} reads {product[field]}, set by {who}", product)
         if applied is not None:
             detail = (
                 f"applied before the restart ({applied['id']}), but {field} has since changed to "
                 f"{product[field]}; not re-applied, so a later change is not overwritten"
             )
-            return {
-                **base,
-                "outcome": "failed",
-                "detail": detail,
-                "readback": product,
-                "steps": steps,
-            }
+            return _result(p, "failed", detail, product)
+        if field == "status":
+            detail = (
+                f"a restart interrupted this status change; it is not visible yet and may still "
+                f"be propagating, so it was NOT resent. Check {pid} before changing it again"
+            )
+            return _result(p, "unknown", detail, product)
+        base = (p.get("baseline") or {}).get("value")
+        if base is None or round(float(base), 2) != have:
+            detail = (
+                f"price is {have:.2f}, not the {base} seen just before the write; someone changed "
+                "it, so it was NOT re-applied"
+            )
+            return _result(p, "failed", detail, product)
         return None
 
     def finish(self, run_id: str) -> None:
@@ -303,12 +311,11 @@ class Harness:
 
     def fail(self, run_id: str, exc: BaseException) -> None:
         error = f"{type(exc).__name__}: {exc}"
-        self.db.update_run(run_id, error=error)
-        run = self.db.get_run(run_id)
+        run = {**self.db.get_run(run_id), "error": error}  # the report sees the error
         report = build_report(run, self.db.proposals(run_id), self.db.events(run_id))
-        with self.db.transaction():
+        with self.db.transaction():  # error, report, terminal status and event: all or nothing
             Tracer(self.db, run_id).emit("error", error=error)
-            self.db.update_run(run_id, status="failed", stage="done", report=report)
+            self.db.update_run(run_id, error=error, status="failed", stage="done", report=report)
         self._sandboxes.pop(run_id, None)
 
     def recover(self) -> list[str]:
@@ -328,15 +335,16 @@ def _last_text(messages: list[Message]) -> str:
     return next((m.text for m in reversed(messages) if m.role == "assistant" and m.text), "")
 
 
-def _unknown(p: dict, detail: str) -> dict:
-    args = p["final_args"] or p["args"]
+def _result(p: dict, outcome: str, detail: str, readback: dict | None = None) -> dict:
+    """A write result decided by the harness (after a restart or an error), not by a send."""
     return {
         "tool": p["tool"],
-        "args": args,
-        "outcome": "unknown",
+        "args": p["final_args"] or p["args"],
+        "outcome": outcome,
         "detail": detail,
-        "readback": None,
+        "readback": readback,
         "attempts": 0,
+        "http_sends": 0,
         "lost_responses": 0,
-        "steps": [],
+        "steps": ["decided by the harness"],
     }

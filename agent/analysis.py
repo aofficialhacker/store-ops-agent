@@ -115,6 +115,11 @@ class SqlSandbox:
         )
         kept: list[list[Any]] = []
         size = len(json.dumps(columns)) + 100  # headers and the result's own keys count too
+        if size > self.max_result_chars:
+            raise SqlError(
+                f"the column headers alone exceed {self.max_result_chars} characters; "
+                "select fewer or shorter columns"
+            )
         for row in rows[: self.max_rows]:
             capped = [_cap_cell(v, self.max_cell_chars) for v in row]
             truncated = truncated or capped != list(row)

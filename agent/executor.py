@@ -38,7 +38,8 @@ class WriteResult:
     outcome: Outcome
     detail: str
     readback: dict[str, Any] | None = None  # what the store shows after the write
-    attempts: int = 0  # write requests sent
+    attempts: int = 0  # write attempts made by the executor
+    http_sends: int = 0  # write requests actually sent, including automatic resends after a 429
     lost_responses: int = 0  # sent writes whose response never arrived
     steps: list[str] = field(default_factory=list)  # short log, goes to the trace
 
@@ -143,22 +144,31 @@ class Executor:
         decision = decide(tool, "write", args, ProductFacts.from_api(product))
         return "; ".join(decision.reasons) if decision.verdict == "block" else ""
 
-    def _recheck(self, tool: str, args: dict[str, Any], before: dict) -> Callable[[], None]:
+    def _recheck(
+        self, tool: str, args: dict[str, Any], before: dict, r: WriteResult
+    ) -> Callable[[], None]:
         """The check run right before any automatic resend after a 429."""
 
         def check() -> None:
-            now = self.client.get_product(args["product_id"])
+            try:
+                now = self.client.get_product(args["product_id"])
+            except StoreError as exc:  # could not look: do not resend (the 429 applied nothing)
+                raise RetryAbortedError(
+                    f"could not re-check the store before resending ({exc})"
+                ) from exc
             if tool == "update_price" and round(now["price"], 2) != round(before["price"], 2):
                 raise RetryAbortedError(f"price changed by someone else to {now['price']:.2f}")
             blocked = self._blocked(tool, args, now)
             if blocked:
                 raise RetryAbortedError(f"policy re-check before resending blocked it: {blocked}")
+            r.http_sends += 1  # the automatic resend that follows
 
         return check
 
     def _send(self, r: WriteResult, label: str, write: Callable[[], Any]) -> Any:
         """Send one write. A lost response is not a failure: the read-back decides."""
         r.attempts += 1
+        r.http_sends += 1
         try:
             return write()
         except StoreError as exc:
@@ -171,8 +181,9 @@ class Executor:
     def _price(self, args: dict[str, Any], r: WriteResult, before: dict) -> None:
         pid, want = args["product_id"], round(float(args["price"]), 2)
         original = round(float(before["price"]), 2)
-        reason, check = args.get("reason", ""), self._recheck("update_price", args, before)
+        reason, check = args.get("reason", ""), self._recheck("update_price", args, before, r)
         for attempt in range(1, self.price_retries + 2):
+            lost_before = r.lost_responses
             self._send(
                 r, f"attempt {attempt}", lambda: self.client.set_price(pid, want, reason, check)
             )
@@ -182,31 +193,47 @@ class Executor:
             if got == want:
                 r.outcome, r.detail = "succeeded", f"price verified at {got:.2f}"
                 return
-            if got != original:
-                r.detail = (
-                    f"price changed by someone else to {got:.2f} during the write "
-                    f"(was {original:.2f}, requested {want:.2f}); not retrying"
-                )
+            if self._price_stop(args, r, got, original, lost=r.lost_responses > lost_before):
                 return
-            blocked = self._blocked("update_price", args, r.readback)
-            if blocked:
-                r.detail = f"policy re-check before retry blocked it: {blocked}"
-                return
-        if r.lost_responses:
+        r.detail = (
+            f"store answered OK each time but price still reads {got:.2f} "
+            f"(requested {want:.2f}) after {r.attempts} attempts; nothing was applied"
+        )
+
+    def _price_stop(
+        self, args: dict[str, Any], r: WriteResult, got: float, original: float, lost: bool
+    ) -> bool:
+        """After a read-back that does not show our price: is a retry still safe?"""
+        want = round(float(args["price"]), 2)
+        if lost:  # the request may still land: never send another on top of it
             r.outcome = "unknown"
             r.detail = (
-                f"price still reads {got:.2f} (requested {want:.2f}) after {r.attempts} attempts, "
-                f"but {r.lost_responses} got no response and may still land; check the store"
+                f"the price request got no usable response and the price reads {got:.2f} "
+                f"(requested {want:.2f}); it may still land, so it was NOT resent. Check the store"
             )
-        else:
+            return True
+        if got != original:
             r.detail = (
-                f"store answered OK each time but price still reads {got:.2f} "
-                f"(requested {want:.2f}) after {r.attempts} attempts; nothing was applied"
+                f"price changed by someone else to {got:.2f} during the write "
+                f"(was {original:.2f}, requested {want:.2f}); not retrying"
             )
+            return True
+        landed = tagged_change(self.client, args["product_id"], "price", args.get("reason", ""))
+        if landed is not None:  # it did apply, then someone set the old price back
+            r.detail = (
+                f"applied ({landed['id']}) but then changed back to {got:.2f} by someone else; "
+                "not re-applied"
+            )
+            return True
+        blocked = self._blocked("update_price", args, r.readback or {})
+        if blocked:
+            r.detail = f"policy re-check before retry blocked it: {blocked}"
+            return True
+        return False
 
     def _status(self, args: dict[str, Any], r: WriteResult, before: dict) -> None:
         pid, want = args["product_id"], args["status"]
-        reason, check = args.get("reason", ""), self._recheck("update_status", args, before)
+        reason, check = args.get("reason", ""), self._recheck("update_status", args, before, r)
         self._send(r, "PATCH status", lambda: self.client.set_status(pid, want, reason, check))
         r.readback, got = self.wait_for_status(pid, want, r.steps)
         if got == want:
@@ -230,18 +257,17 @@ class Executor:
 
     def _restock(self, args: dict[str, Any], r: WriteResult, before: dict) -> None:
         pid, qty, reason = args["product_id"], int(args["quantity"]), args.get("reason", "")
-        check = self._recheck("create_restock_order", args, before)
+        check = self._recheck("create_restock_order", args, before, r)
         # Sent once and never resent by us: a second POST would place a second order.
         sent = self._send(
             r, "POST order", lambda: self.client.create_restock(pid, qty, reason, check)
         )
-        if sent is None:  # no usable response: look the order up by its tag instead of guessing
-            orders = find_tagged_orders(self.client, pid, reason)
-        else:
-            orders = [
-                o for o in self.client.restock_orders(product_id=pid) if o["id"] == sent["id"]
-            ]
+        # Always judge by every order carrying this proposal's tag: exactly one must exist.
+        orders = find_tagged_orders(self.client, pid, reason)
         r.outcome, r.detail, r.readback = check_orders(orders, qty)
+        if r.outcome == "succeeded" and sent and sent.get("id") not in (None, r.readback["id"]):
+            r.outcome = "failed"
+            r.detail = f"the store answered with order {sent['id']} but the tagged order is {r.readback['id']}"
         if r.outcome == "unknown":
             r.detail = (
                 f"the order request got no usable response and {r.detail}; it was NOT resent. "

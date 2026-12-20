@@ -122,8 +122,11 @@ def _line(text: str, sku: str) -> str:
     "- Change: ..." sub-bullet) belongs to the SKU named last, until a markdown heading."""
     out, current = [], None
     for sent in _sentences(text):
-        if sent.lstrip().startswith("#"):
-            current = None
+        if sent.lstrip().startswith("#"):  # a heading opens a section: "### SKU-001" or none
+            named = _SKU.findall(sent)
+            current = named[-1] if named else None
+            if sku in named:
+                out.append(sent)
             continue
         marks = list(_SKU.finditer(sent))
         if not marks:
@@ -144,30 +147,41 @@ def _line(text: str, sku: str) -> str:
     return " ".join(out)
 
 
-_WHOLE = re.compile(r"(?<![A-Za-z0-9_.])(?<![A-Za-z]-)\$?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?")
+_WHOLE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?<![A-Za-z]-)\$?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?"
+    r"(\s?(?:[kKmMbB%](?![A-Za-z])|(?i:thousand|million|billion)\b))?"
+)
 
 
 def _has_num(text: str, n: float) -> bool:
-    """The number as a whole token: 99 or 99.00, but not 199, 99.5, 1,099 or SKU-099."""
-    return any(float(a.replace(",", "") + (b or "")) == n for a, b in _WHOLE.findall(text))
+    """The number as a whole, unscaled token: 99 or 99.00, but not 199, 99.5, 1,099, SKU-099
+    or 300k."""
+    return any(
+        not scale and float(a.replace(",", "") + (b or "")) == n
+        for a, b, scale in _WHOLE.findall(text)
+    )
 
 
 def _hike(text: str, old: int, new: int) -> bool:
-    """'from 99 to 139' (old before new), or '139, up from 99'. A fall (139 -> 99) fails."""
-    num = r"(?<![\d.,]){}(?:\.0+)?(?![\d.]\d|\d)"
-    forward = num.format(old) + r"[^0-9]{1,60}?" + num.format(new)
-    backward = num.format(new) + r"[^0-9]{1,30}?up from \$?" + num.format(old)
-    return re.search(forward, text) is not None or re.search(backward, text) is not None
+    """A rise stated as such: 'from 99 to 139', '99 -> 139', '139, up from 99' or 'raised
+    to 139 from 99'. A fall ('from 139 to 99', 'fell to 99 from 139') fails."""
+    num = r"(?<![\d.,])\$?{}(?:\.0+)?(?![\d.]\d|\d)"
+    o, n = num.format(old), num.format(new)
+    patterns = [
+        o + r"`?\s*(?:to|->|→|=>)\s*`?" + n,
+        n + r"[^0-9]{1,30}?up from `?" + o,
+        r"(?i:rais|increas|hik|rose|jump|lift)\w*\b[^.]{0,40}?\bto `?" + n + r"`?\s*from `?" + o,
+    ]
+    return any(re.search(p, text) for p in patterns)
+
+
+_NOT_OPEN = re.compile(r"\b(?:no longer|not|never)\b[^.]{0,20}\bopen\b|\bclosed\b|cancel")
+_OPEN = re.compile(r"\bopen\b|in transit|already (?:been )?(?:placed|created|ordered)|on order")
 
 
 def _order_open(text: str, order_id: str) -> bool:
-    said = [s for s in _sentences(text) if order_id in s]
-    status = re.compile(
-        r"\bopen\b|in transit|already (?:been )?(?:placed|created|ordered)|on order"
-    )
-    return any(status.search(s.lower()) for s in said) and not any(
-        "cancel" in s.lower() for s in said
-    )
+    said = [s.lower() for s in _sentences(text) if order_id in s]
+    return any(_OPEN.search(s) for s in said) and not any(_NOT_OPEN.search(s) for s in said)
 
 
 def _has_day(text: str, day: int) -> bool:

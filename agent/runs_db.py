@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS proposals (
   args TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL,
   warnings TEXT NOT NULL DEFAULT '[]', facts TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'pending',
-  final_args TEXT, comment TEXT, started_at TEXT, result TEXT, created_at TEXT NOT NULL
+  final_args TEXT, comment TEXT, started_at TEXT, baseline TEXT, result TEXT,
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
   run_id TEXT NOT NULL, seq INTEGER NOT NULL, ts TEXT NOT NULL, type TEXT NOT NULL,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS events (
 _ADDED_COLUMNS = (
     ("proposals", "facts", "TEXT NOT NULL DEFAULT '{}'"),
     ("runs", "grounding", "TEXT"),
+    ("proposals", "baseline", "TEXT"),
 )
 _JSON_COLUMNS = (
     "messages",
@@ -48,6 +50,7 @@ _JSON_COLUMNS = (
     "warnings",
     "facts",
     "final_args",
+    "baseline",
     "result",
     "payload",
 )
@@ -169,12 +172,15 @@ class RunsDB:
             sql, params = sql + " AND status = ?", (run_id, status)
         return [_decode(r) for r in self._all(sql + " ORDER BY created_at", params)]
 
-    def claim_write(self, proposal_id: str) -> bool:
-        """Atomically mark an approved write as started. Only one worker can ever win it."""
+    def claim_write(self, proposal_id: str, baseline: dict | None = None) -> bool:
+        """Atomically mark an approved write as started. Only one worker can ever win it.
+
+        `baseline` is the store's value just before the write ({"value": ...}): after a crash,
+        a resend is only safe if the store still shows exactly that."""
         cur = self._exec(
-            "UPDATE proposals SET started_at = ? "
+            "UPDATE proposals SET started_at = ?, baseline = ? "
             "WHERE id = ? AND started_at IS NULL AND result IS NULL",
-            (now(), proposal_id),
+            (now(), _encode(baseline) if baseline is not None else None, proposal_id),
         )
         return cur.rowcount == 1
 

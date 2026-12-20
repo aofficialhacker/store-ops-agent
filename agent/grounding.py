@@ -23,12 +23,15 @@ from agent.policy import DEFAULT_LIMITS
 _DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?:T[\d:.]+Z?)?")
 _LIST_MARKER = re.compile(r"^[ \t]*\d+[.)][ \t]", re.MULTILINE)
 _NUMBER = re.compile(
-    r"(?<![A-Za-z0-9_.])(?<![A-Za-z]-)"  # not inside an identifier or another number
+    # Not inside an identifier ("SKU-019", "rev_h1") or another number; but the second end of
+    # a scaled range ("1k-9k") is a number of its own.
+    r"(?<![A-Za-z0-9_.])(?:(?<![A-Za-z]-)|(?<=\d[kKmMbB]-))"
     r"(?:USD ?|US\$|\$)?-?"
-    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
-    r"(?P<suf>%|[kKmMbB](?![A-Za-z])| ?(?:thousand|million|billion)\b)?"
+    r"(?P<num>(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"(?P<suf>%|[kKmMbB](?![A-Za-z])| ?(?i:thousand|million|billion)\b)?"
 )
 _SCALE = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "billion": 1e9}
+_CUT_NOTE = re.compile(r"\.\.\.\[cut, \d+ chars\]$")  # added by the SQL runner, not data
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,7 @@ class Evidence:
         if isinstance(value, int | float):
             self.numbers.add(float(value))
         elif isinstance(value, str):
-            for tok in tokens(value):
+            for tok in tokens(_CUT_NOTE.sub("", value)):
                 if tok.kind == "date":
                     self.dates.add(tok.text[:10])
                     self.numbers.update(float(p) for p in tok.text[:10].split("-"))
@@ -79,6 +82,7 @@ def tokens(text: str) -> list[Token]:
             continue
         num, suf = m.group("num"), (m.group("suf") or "").strip().lower()
         digits = num.replace(",", "")
+        plain = re.split(r"[eE]", digits)[0]  # "3e6" is 3,000,000, compared at whole precision
         found.append(
             Token(
                 text=m.group(),
@@ -86,7 +90,7 @@ def tokens(text: str) -> list[Token]:
                 end=m.end(),
                 kind="number",
                 mantissa=float(digits),
-                decimals=len(digits.split(".")[1]) if "." in digits else 0,
+                decimals=len(plain.split(".")[1]) if "." in plain and plain == digits else 0,
                 scale=_SCALE.get(suf, 1.0),
                 percent=suf == "%",
             )

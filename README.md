@@ -7,7 +7,9 @@ by reading the store back**, and reports honestly, including partial failures.
 - Thin custom harness (no agent framework), provider-neutral model interface, Gemini adapter.
 - Every tool call passes one deterministic policy gate: `allow` reads, `ask` on writes, `block` unsafe writes.
 - Durable runs in SQLite: a run paused for review survives a server restart.
-- Latest evals on the real model: **7/7 scenarios, 41/41 checks, all graded by code** ([results](#evals)).
+- Last completed eval pass on the real model: **7/7 scenarios, 41/41 checks, all graded by code**, on
+  an earlier commit with the earlier 41-check suite; the current, stricter 44-check suite is waiting
+  for a full pass ([details](#evals)).
 
 The original starter-kit README (mock store API, fault modes) is in [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
 
@@ -36,7 +38,7 @@ uv run store-api              # terminal 1: mock store on :8100
 uv run agent-api              # terminal 2: agent service on :8200
 
 uv run python -m evals.run    # evals: own store on a free port, own DB, real model, ~5 min
-uv run pytest                 # 90 unit/integration tests, no model or key needed
+uv run pytest                 # 110 unit/integration tests, no model or key needed
 uv run ruff check .
 ```
 
@@ -237,15 +239,15 @@ write needs a real `reason` and `evidence`.
 
 | Situation | Behaviour |
 |---|---|
-| HTTP 429 | Retried for every method (the limiter rejects before the handler, so nothing was applied), honouring `Retry-After`, capped exponential backoff with jitter, max 5 tries. Each retry is a trace event. Before an automatic resend of a **write**, the executor re-reads the product and re-runs the policy, and aborts if the store changed meanwhile (a price moved by someone else is never overwritten by a retry). |
-| Timeout / 5xx / unreadable body | Retried for GET only. A write without a usable response is not resent blindly: the store is read back (price, status) or the order is looked up by its tag (restock). If a write was sent but cannot be confirmed (it may still land, or the check-read failed), the outcome is `unknown`, never "rejected". |
+| HTTP 429 | Retried for every method (the limiter rejects before the handler, so nothing was applied), honouring `Retry-After`, capped exponential backoff with jitter, max 5 tries. Each retry is a trace event. Before an automatic resend of a **write**, the executor re-reads the product and re-runs the policy, and aborts if the store changed meanwhile or cannot be read ("not resent"). `http_sends` counts every request actually sent, resends included. |
+| Timeout / 5xx / unreadable or odd reply | Retried for GET only (an unreadable or wrongly shaped read is retried too). A write without a usable response is never sent again on top of itself: the store is read back (price, status) or the order is looked up by its tag (restock). If it cannot be confirmed (it may still land, or the check-read failed), the outcome is `unknown`, never "rejected". An unexpected error in one write marks that write `unknown` / `failed` and the other approved writes still run. |
 | 422 validation error | Not retried; the change is reported failed with the store's message. |
-| Price write | PATCH, then GET the product. If the price did not change (silent drop), the policy is re-checked on that fresh read and the PATCH resent, up to 2 more times. Still wrong: `failed`, with the real read-back price. If someone else moved the price in between, it stops ("changed by someone else"), so a retry can never push a change the policy would now block. |
+| Price write | PATCH, then GET the product. If the store answered OK but the price did not change (the silent drop), the store's change log is checked (did it apply and get changed back? then stop) and the policy re-run, then the PATCH is resent, up to 2 more times. Still wrong: `failed`, with the real read-back price. If someone else moved the price in between, it stops ("changed by someone else"). |
 | Status write | PATCH, then poll GET every 0.5 s for up to 6 s. Not visible by then: `failed`, "not verified, may still propagate". |
-| Restock order | POST once (never resent: a second POST would order twice), then the order must appear in `GET /restock-orders` with the right quantity and status. If the POST's response is lost, the order is looked up by its tag; if it cannot be found the outcome is `unknown` and a human checks. |
-| Crash mid-execution | Each write is tagged with its proposal id (`[P-xxxx] reason`) and claimed atomically before it is sent. On restart, a started restock is looked up by its tag (exactly one order, right quantity and status); if none is found it is `unknown` and NOT resent; two with one tag is `failed`. A started price/status write is read back (status: through its propagation lag) and checked against the store's own change log: if our tagged change is there but the value has since changed, it is NOT re-applied (`failed`, "changed since"); only a write that never landed is sent again, through the normal checks. A check that fails gives `unknown` for that write, not a failed run. |
-| Model API | Each Gemini request has a 120 s timeout and retries 429/5xx with backoff; a whole investigation phase has a 10-minute limit (checked between turns). Approved writes run on their own workers, so slow investigations never delay them. |
-| State changes | A status change and its trace event (and a write result and its event) are saved in one transaction, so a crash cannot leave them out of step. |
+| Restock order | POST once (never resent: a second POST would order twice). It is then judged by every order carrying the proposal's tag: exactly one, with the right quantity and status, matching the id the store returned. None found is `unknown` (a human checks); two with one tag is `failed`. |
+| Crash mid-execution | Each write is tagged with its proposal id (`[P-xxxx] reason`) and claimed atomically before it is sent, together with the store's value just before it (`baseline`). On restart: a started restock is judged by its tag as above and never resent. A price or status that already shows the requested value is `succeeded` ("set by this write" only if our tagged change is in the store's log, otherwise "author unconfirmed"). If our tagged change is in the log but the value has since changed, it is NOT re-applied. A status change that is not visible yet is `unknown` and never resent (it may still be propagating, up to 30 s in this store). A price is resent only if the store still shows exactly the `baseline`; otherwise someone changed it and it is NOT re-applied. |
+| Model API | Each Gemini request has a 120 s timeout and retries 429/5xx with backoff; a whole investigation phase, store snapshot included, has a 10-minute limit (checked between turns). Approved writes always run on their own workers, so slow investigations never delay them. |
+| State changes | A status change and its trace event, a write result and its event, and a failure (error, report, status, event) are each saved in one transaction, so a crash cannot leave them out of step. |
 
 There is no automatic rollback of *other* changes when one fails: each change stands alone and the
 report says exactly which landed. A failed price write has nothing to roll back (it never applied).
@@ -283,8 +285,9 @@ depends on (current price, stock, status) is always read fresh from the store, n
    product / history / order fields, code-computed facts), the request, a policy limit or a proposed
    value; every ISO date must appear in that data. Column names, keys, error messages and row counts
    are not evidence (`SELECT 99999` names its column "99999"). Numbers inside identifiers (`SKU-019`,
-   `RO-002`) are neither checked nor evidence. One tokenizer reads `.75%`, `1,300`, `10,20,30` (three
-   numbers), `$`/`USD` prefixes and `1.5M`, and keeps each number's position. If anything is unbacked,
+   `RO-002`) are neither checked nor evidence, and neither is the SQL runner's own "[cut, N chars]"
+   note. One tokenizer reads `.75%`, `1,300`, `10,20,30` (three numbers), `$`/`USD` prefixes, `1.5M`
+   and `$1.5 Million`, scaled ranges (`1k-9k`) and `3e6`, and keeps each number's position. If anything is unbacked,
    the harness sends the list back ("query it or delete it") up to 2 times; what remains is tagged
    `[unverified]` exactly where it stands, shown to the reviewer on `GET /runs/{id}`, and named in a
    WARNING in the report summary. A proposal's reason and evidence get the same check.
@@ -302,7 +305,7 @@ words), so the check is a strong filter, not a proof.
 Structured JSON events per run in SQLite (`GET /runs/{id}/events`): `run_started`, `model_call`
 (latency, input/output tokens, tool calls requested), `tool_call` (input, output, latency),
 `policy_decision` (allow / ask / block, reasons, warnings), `store_retry`, `proposal_created`,
-`grounding_check`, `awaiting_review`, `review_decision`, `write_result` (attempts, read-back steps),
+`grounding_check`, `awaiting_review`, `review_decision`, `write_result` (attempts, HTTP sends, lost responses, read-back steps),
 `run_finished`, `error`. The report adds token totals.
 
 ## Evals
@@ -315,10 +318,16 @@ uv run python -m evals.run --only 2,5
 The runner starts its own mock store on a free port with its own database file (`data/evals/`, kept
 so every scenario's trace can be inspected), and before each scenario calls `POST /admin/reset` and
 `POST /admin/faults`. It drives the agent through its FastAPI app with the **real model** and grades
-with **plain code** against the API, the store's real state and the seed data (no LLM judge). Results
-are written to `evals/results/latest.md` and `latest.json`.
+with **plain code** against the API, the store's real state and the seed data (no LLM judge). Each
+run writes its own results pair, `evals/results/runs/<run>.md` and `.json` (named like its database);
+`evals/results/latest.*` are copies of the newest run. One limit: the free port is chosen by binding
+and releasing a socket, and the mock store (provided as-is, not modified here) cannot prove which
+process answered, so two runs started in the same instant could in theory meet on one port.
 
-Latest output:
+The current suite has 44 checks. Its first full pass on the current code is still to come: the
+free-tier daily quota of the model ran out during the last passes (each pass needs about 60 model
+calls). The last **completed** pass is below; it ran on an earlier commit with the earlier, weaker
+41-check suite, so it is shown for that commit only:
 
 **7/7 scenarios passed, 41/41 checks** (model `gemini-2.5-flash`, 2026-12-20 13:29 UTC, all graders are code)
 
