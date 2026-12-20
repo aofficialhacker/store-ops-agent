@@ -65,10 +65,7 @@ def test_cte_disguised_write_is_refused(sandbox):
 
 def test_runaway_query_is_stopped():
     box = SqlSandbox({}, time_limit_s=0.2)
-    sql = (
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) "
-        "SELECT count(*) FROM n"
-    )
+    sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n"
     with pytest.raises(SqlError, match="stopped after"):
         box.run(sql)
 

@@ -92,7 +92,9 @@ def test_status_that_never_shows_up_is_not_reported_as_success():
 
 def test_restock_is_verified_in_order_list():
     _, ex, _, _ = setup()
-    r = ex.execute("create_restock_order", {"product_id": "SKU-008", "quantity": 178, "reason": "x"})
+    r = ex.execute(
+        "create_restock_order", {"product_id": "SKU-008", "quantity": 178, "reason": "x"}
+    )
     assert r.outcome == "succeeded"
     assert r.readback["total_cost"] == 178 * 28.0
 
@@ -112,6 +114,8 @@ def test_everything_together_under_default_faults():
     results = [
         ex.execute("update_price", {"product_id": "SKU-001", "price": 99.0, "reason": "r"}),
         ex.execute("update_status", {"product_id": "SKU-014", "status": "active", "reason": "r"}),
-        ex.execute("create_restock_order", {"product_id": "SKU-008", "quantity": 178, "reason": "r"}),
+        ex.execute(
+            "create_restock_order", {"product_id": "SKU-008", "quantity": 178, "reason": "r"}
+        ),
     ]
     assert [r.outcome for r in results] == ["succeeded"] * 3
