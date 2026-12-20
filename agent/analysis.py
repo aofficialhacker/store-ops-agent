@@ -1,0 +1,114 @@
+"""Read-only SQL over a snapshot of the store, so the model computes numbers instead of guessing.
+
+At run start the store's products, daily metrics, change history and restock orders are
+fetched through the API into an in-memory SQLite database. The model may then run one
+SELECT / WITH statement at a time.
+
+Protects against: any write or schema change (authorizer allows only reads and functions,
+plus PRAGMA query_only), ATTACH of files, PRAGMAs, extension loading (off by default),
+more than one statement per call, runaway queries (stopped after `time_limit_s`), and huge
+results flooding the prompt (capped at `max_rows`).
+Does NOT protect against: a wrong but valid query (the model can still ask the wrong
+question), the snapshot going stale while the run is paused, or memory use inside the time
+limit. It is a guard for a trusted model on read-only data, not a sandbox for hostile code.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from agent.store_client import StoreClient
+
+_TABLES = {
+    "products": (
+        "id TEXT PRIMARY KEY, name TEXT, category TEXT, price REAL, unit_cost REAL, "
+        "stock INTEGER, status TEXT, supplier_max_restock INTEGER"
+    ),
+    "daily_metrics": (
+        "date TEXT, product_id TEXT, page_views INTEGER, add_to_carts INTEGER, "
+        "orders INTEGER, revenue REAL"
+    ),
+    "change_history": (
+        "id TEXT, timestamp TEXT, product_id TEXT, actor TEXT, field TEXT, "
+        "old_value TEXT, new_value TEXT, note TEXT"
+    ),
+    "restock_orders": (
+        "id TEXT, product_id TEXT, quantity INTEGER, unit_cost REAL, total_cost REAL, "
+        "status TEXT, created_at TEXT, reason TEXT"
+    ),
+}
+
+_ALLOWED_ACTIONS = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+    _ALLOWED_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
+
+
+class SqlError(Exception):
+    pass
+
+
+class SqlSandbox:
+    def __init__(
+        self, data: dict[str, list[dict]], time_limit_s: float = 2.0, max_rows: int = 200
+    ) -> None:
+        self.time_limit_s = time_limit_s
+        self.max_rows = max_rows
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        for table, columns in _TABLES.items():
+            self._conn.execute(f"CREATE TABLE {table} ({columns})")
+            names = [c.split()[0] for c in columns.split(", ")]
+            rows = [tuple(r.get(n) for n in names) for r in data.get(table, [])]
+            marks = ", ".join("?" * len(names))
+            self._conn.executemany(f"INSERT INTO {table} VALUES ({marks})", rows)
+        self._conn.commit()
+        self._conn.execute("PRAGMA query_only = ON")
+        self._conn.set_authorizer(_authorize)
+
+    @classmethod
+    def from_store(cls, client: StoreClient, **kwargs: Any) -> SqlSandbox:
+        return cls(
+            {
+                "products": client.list_products(),
+                "daily_metrics": client.metrics(),
+                "change_history": client.change_history(),
+                "restock_orders": client.restock_orders(),
+            },
+            **kwargs,
+        )
+
+    @staticmethod
+    def schema() -> str:
+        return "\n".join(f"{t}({c})" for t, c in _TABLES.items())
+
+    def run(self, sql: str) -> dict[str, Any]:
+        head = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if head not in ("SELECT", "WITH"):
+            raise SqlError("only a single SELECT or WITH query is allowed")
+        deadline = time.monotonic() + self.time_limit_s
+        with self._lock:
+            self._conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+            try:
+                cur = self._conn.execute(sql)
+                rows = cur.fetchmany(self.max_rows + 1)
+            except sqlite3.Error as exc:
+                timed_out = "interrupted" in str(exc)
+                why = f"stopped after {self.time_limit_s}s" if timed_out else str(exc)
+                raise SqlError(why) from exc
+            finally:
+                self._conn.set_progress_handler(None, 0)
+        columns = [d[0] for d in cur.description or []]
+        truncated = len(rows) > self.max_rows
+        return {
+            "columns": columns,
+            "rows": [list(r) for r in rows[: self.max_rows]],
+            "row_count": min(len(rows), self.max_rows),
+            "truncated": truncated,
+        }
+
+
+def _authorize(action: int, *_args: Any) -> int:
+    return sqlite3.SQLITE_OK if action in _ALLOWED_ACTIONS else sqlite3.SQLITE_DENY
