@@ -8,24 +8,27 @@ dependencies = [
     "fastapi>=0.115.0",
     "pydantic>=2.10.0",
     "uvicorn>=0.32.0",
+    "httpx>=0.28.0",
+    "google-genai>=1.0.0",
+    "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "httpx>=0.28.0",
     "pytest>=8.3.0",
     "ruff>=0.8.0",
 ]
 
 [project.scripts]
 store-api = "store_api.app:run"
+agent-api = "agent.api:run"
 
 [build-system]
 requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["store_api"]
+packages = ["store_api", "agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -56,7 +59,7 @@ extend-select = [
 max-complexity = 10
 
 [tool.ruff.lint.isort]
-known-first-party = ["store_api"]
+known-first-party = ["store_api", "agent", "evals"]
 
 [tool.ruff.lint.pylint]
 max-args = 7
